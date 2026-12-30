@@ -1,0 +1,18 @@
+MODULE Main;
+IMPORT Modbus, Values := Modbus.Values, Math, Text, Con := IO.Console;
+
+(* An energy meter keeps its voltage in input registers 0 and 1, as a floating-point number, upper half first. *)
+PROCEDURE main(): INTEGER;
+VAR meter: Modbus.Connection; v: ARRAY 2 OF INTEGER; status, ignored: INTEGER; volts: REAL;
+BEGIN
+  status := Modbus.Open(meter, "127.0.0.1:1502");
+  IF status = Modbus.Ok THEN status := Modbus.ReadInputRegisters(meter, 0, v) END;
+  IF status = Modbus.Ok THEN
+    volts := Values.Real32(v[0], v[1]);
+    IF Math.IsFinite(volts) THEN ignored := Con.PrintLine(Text.FromReal(volts) + " V") ELSE ignored := Con.PrintLine("the meter has no value") END
+  ELSIF status = Modbus.Refused THEN ignored := Con.PrintLine(Modbus.DescribeException(Modbus.ExceptionCode(meter)))
+  ELSE ignored := Con.PrintLine(Modbus.Describe(status)) END;
+  Modbus.Close(meter);
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,95 @@
+(* A stand-in for Net.TCP, only for the test beside it. There is no network. The test says what comes in and looks at what went out. What comes does
+   not depend on the clock, but for `delay`: before a request each piece comes after one look in vain, and after a request at once. *)
+MODULE Net.TCP;
+IMPORT IP := Net.IP, E := Host.Events, Host, IO;
+
+CONST Readable* = 1; Writable* = 2;
+
+TYPE Stream* = RECORD linked: BOOLEAN END;
+
+  (* What the test sees and sets. It is one record, since a module cannot write into the variables of another one. *)
+  World* = POINTER TO RECORD
+    port*, links*: INTEGER;                              (* where the last connection went, and how many there were *)
+    hangs*, ends*, endless*, echo*: BOOLEAN;             (* connecting never ends; the other side hangs up when all is read; bytes without end; an echo *)
+    delay*: INTEGER;                                     (* so many milliseconds after a request the device begins to answer *)
+    sent*: ARRAY 300 OF BYTE; count*, requests*: INTEGER;       (* the last request, and how many there were *)
+    refuses*: BOOLEAN; changes*: INTEGER;                (* the next Modify is refused, once; how many calls of Modify there were *)
+    repeats*: BOOLEAN;                                   (* the answer comes again and again *)
+    unread*: BOOLEAN;                                    (* at the last request something was still waiting to be read *)
+    early*, answer*: ARRAY 300 OF BYTE; earlyCount*, answerCount*: INTEGER      (* what comes after connecting, and after a request *)
+  END;
+
+VAR w*: World; input: ARRAY 2000 OF BYTE; have, taken, ready, mark: INTEGER; look, asked: BOOLEAN;
+
+PROCEDURE Add(src: ARRAY OF BYTE; n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO n - 1 DO input[have] := src[i]; INC(have) END
+END Add;
+
+PROCEDURE Connect*(VAR stream: Stream; remote: IP.Endpoint): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  w.port := IP.Port(remote); INC(w.links); stream.linked := TRUE; have := 0; taken := 0; look := FALSE; asked := FALSE; Add(w.early, w.earlyCount); w.earlyCount := 0;
+  status := IO.Ok; IF w.hangs THEN status := IO.WouldBlock END
+RETURN status
+END Connect;
+
+PROCEDURE Finish*(VAR stream: Stream): INTEGER;
+BEGIN ASSERT(stream.linked)
+RETURN IO.WouldBlock
+END Finish;
+
+PROCEDURE SetNoDelay*(VAR stream: Stream; enabled: BOOLEAN): INTEGER;
+BEGIN ASSERT(stream.linked & enabled)
+RETURN IO.Ok
+END SetNoDelay;
+
+PROCEDURE Watch*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN ASSERT(stream.linked)
+RETURN IO.Ok
+END Watch;
+
+PROCEDURE Modify*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  ASSERT(stream.linked); INC(w.changes); status := IO.Ok; IF w.refuses THEN status := IO.Failed; w.refuses := FALSE END
+RETURN status
+END Modify;
+
+(* Pieces of 5 bytes. *)
+PROCEDURE ReadSome*(VAR stream: Stream; VAR dst: ARRAY OF BYTE; start, wanted: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  ASSERT(stream.linked & (start >= 0) & (wanted > 0) & (start + wanted <= LEN(dst))); n := 0; look := ~look; status := IO.WouldBlock;
+  IF w.repeats & asked & (taken = have) THEN taken := mark END;
+  IF w.endless THEN dst[start] := 85; n := 1; status := IO.Ok
+  ELSIF asked OR ~look THEN
+    IF asked & (Host.Monotonic() < ready) THEN (* not yet *)
+    ELSIF taken < have THEN
+      WHILE (n < wanted) & (n < 5) & (taken < have) DO dst[start + n] := input[taken]; INC(n); INC(taken) END; status := IO.Ok
+    ELSIF asked & w.ends THEN status := IO.End END
+  END
+RETURN status
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR stream: Stream; src: ARRAY OF BYTE; start, wanted: INTEGER; VAR n: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  ASSERT(stream.linked & (start = 0)); INC(w.requests); w.unread := taken < have; w.count := wanted; n := wanted; asked := TRUE;
+  ready := Host.Monotonic() + w.delay * 1000000;
+  FOR i := 0 TO wanted - 1 DO w.sent[i] := src[i] END;
+  IF w.echo THEN Add(w.sent, w.count) END; mark := have; Add(w.answer, w.answerCount)
+RETURN IO.Ok
+END WriteSome;
+
+PROCEDURE Close*(VAR stream: Stream): INTEGER;
+BEGIN ASSERT(stream.linked); stream.linked := FALSE
+RETURN IO.Ok
+END Close;
+
+PROCEDURE Leave*;
+BEGIN FREE(w)
+END Leave;
+
+BEGIN NEW(w)
+END Net.TCP.

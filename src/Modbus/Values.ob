@@ -1,0 +1,79 @@
+(** Other numbers in registers. A register holds 16 bits: a number from 0 to 65535. Numbers of 32 bits take two registers, and the manual of the
+    device says which comes first: give the one with the upper half as `high`. So it is `Values.Real32(v[0], v[1])` for most devices, and
+    `Values.Real32(v[1], v[0])` for one that sends the lower half first. Of numbers outside 0 to 65535, only the lowest 16 bits count. No heap. *)
+MODULE Modbus.Values;
+IMPORT SYSTEM;
+
+CONST Half = 65536; Two23 = 800000H; Two52 = 10000000000000H;   (* LIMITS.md#fixed-by-the-standard *)
+
+(** A register as a number with a sign, -32768 to 32767: 65535 is -1. *)
+PROCEDURE Signed16*(register: INTEGER): INTEGER;
+RETURN (register MOD Half + 32768) MOD Half - 32768
+END Signed16;
+
+(** The register for a number with a sign. FALSE if it is not from -32768 to 32767; then `register` is unchanged. *)
+PROCEDURE FromSigned16*(value: INTEGER; VAR register: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (value >= -32768) & (value <= 32767); IF ok THEN register := value MOD Half END
+RETURN ok
+END FromSigned16;
+
+(** Two registers as a number from 0 to 4294967295. *)
+PROCEDURE Unsigned32*(high, low: INTEGER): INTEGER;
+RETURN high MOD Half * Half + low MOD Half
+END Unsigned32;
+
+(** Two registers as a number with a sign. *)
+PROCEDURE Signed32*(high, low: INTEGER): INTEGER;
+RETURN Signed16(high) * Half + low MOD Half
+END Signed32;
+
+(** The two registers for a number of 32 bits, with or without a sign: -2147483648 to 4294967295. FALSE if it is not in there; then `high` and
+    `low` are unchanged. *)
+PROCEDURE FromInteger32*(value: INTEGER; VAR high, low: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (value >= -80000000H) & (value <= 0FFFFFFFFH);   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok THEN high := value DIV Half MOD Half; low := value MOD Half END
+RETURN ok
+END FromInteger32;
+
+(* The floating-point number with these 64 bits. *)
+PROCEDURE Made(bits: INTEGER): REAL;
+RETURN SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, bits))
+END Made;
+
+(** Two registers as a floating-point number of 32 bits (IEEE 754). The result is exact. Some devices send "not a number" for a sensor that is
+    missing, or an infinite number: test it with Math.IsFinite before you print it, since Text.FromReal traps for both. *)
+PROCEDURE Real32*(high, low: INTEGER): REAL;
+VAR bits, exponent, fraction: INTEGER; x: REAL;
+BEGIN
+  bits := Unsigned32(high, low); exponent := bits DIV Two23 MOD 256; fraction := bits MOD Two23;
+  IF exponent = 0 THEN x := FLT(fraction) * Made((1023 - 149) * Two52)
+  ELSE
+    IF exponent = 255 THEN exponent := 2047 ELSE exponent := exponent + 1023 - 127 END;
+    x := Made(exponent * Two52 + fraction * 20000000H)
+  END;
+  IF bits >= 80000000H THEN x := -x END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN x
+END Real32;
+
+(** The two registers for a floating-point number of 32 bits, the nearest there is; between two, the even one. FALSE if `x` is not a number, is
+    infinite, or is too large for 32 bits; then `high` and `low` are unchanged. *)
+PROCEDURE FromReal32*(x: REAL; VAR high, low: INTEGER): BOOLEAN;
+VAR bits, exponent, fraction, shift, rest, sign: INTEGER; ok: BOOLEAN;
+BEGIN
+  bits := SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)); sign := ORD(bits < 0); bits := ORD(BITS(bits) - {63});
+  exponent := bits DIV Two52 - 1023 + 127; fraction := bits MOD Two52 + Two52; shift := 29;
+  IF exponent < 1 THEN shift := shift + 1 - exponent; exponent := 1 END;      (* so small that it loses digits *)
+  IF shift > 54 THEN fraction := 0
+  ELSE
+    rest := fraction MOD LSL(1, shift); fraction := ASR(fraction, shift);
+    IF (2 * rest > LSL(1, shift)) OR (2 * rest = LSL(1, shift)) & ODD(fraction) THEN INC(fraction) END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  bits := (exponent - 1) * Two23 + fraction;                    (* a carry goes into the exponent, as it should *)
+  ok := bits < 255 * Two23;   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok THEN high := bits DIV Half + 32768 * sign; low := bits MOD Half END
+RETURN ok
+END FromReal32;
+END Modbus.Values.

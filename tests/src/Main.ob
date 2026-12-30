@@ -1,0 +1,333 @@
+(* Requests and answers worked out by hand, everything that is refused, and numbers in registers. This program also runs without a heap. *)
+MODULE Main;
+IMPORT F := Modbus.Frames, V := Modbus.Values, Bytes, Math, Random;
+
+CONST Untouched = 123456789; Huge = 9223372036854775807;
+
+VAR r: F.Request; data: ARRAY F.MaxFrame OF BYTE; values, written: ARRAY F.MaxValues OF INTEGER; part: Bytes.Range;
+    length, at, wanted, exception: INTEGER; seed: Random.State;
+
+PROCEDURE Ask(form, unit, function, start, count: INTEGER);
+BEGIN r.form := form; r.sequence := 258; r.unit := unit; r.function := function; r.start := start; r.count := count
+END Ask;
+
+(* The next two bytes of the request. *)
+PROCEDURE Next(word: INTEGER);
+BEGIN ASSERT(256 * data[at] + data[at + 1] = word); INC(at, 2)   (* two bytes of the request *)
+END Next;
+
+PROCEDURE Last(byte: INTEGER);
+BEGIN ASSERT(data[at] = byte); INC(at)   (* a byte of the request *)
+END Last;
+
+PROCEDURE Encode;
+BEGIN at := 0; length := 0; ASSERT(F.Encode(r, written, data, length) = F.Ok)
+END Encode;
+
+(* Another way to the checksum: divide the bits, the lowest of each byte first, by x^16 + x^15 + x^2 + 1, after turning over the first 16. *)
+PROCEDURE Remainder(count: INTEGER): INTEGER;
+VAR bits: ARRAY 8 * F.MaxFrame + 16 OF BOOLEAN; i, sum: INTEGER;
+BEGIN
+  FOR i := 0 TO 8 * count + 15 DO bits[i] := FALSE END;
+  FOR i := 0 TO 8 * count - 1 DO bits[i] := ODD(ASR(data[i DIV 8], i MOD 8)) # (i < 16) END;
+  FOR i := 0 TO 8 * count - 1 DO
+    IF bits[i] THEN bits[i + 1] := ~bits[i + 1]; bits[i + 14] := ~bits[i + 14]; bits[i + 16] := ~bits[i + 16] END
+  END;
+  sum := 0; FOR i := 0 TO 15 DO IF bits[8 * count + i] THEN INC(sum, LSL(1, i)) END END
+RETURN sum
+END Remainder;
+
+PROCEDURE Seal(count: INTEGER);
+VAR sum: INTEGER;
+BEGIN sum := Remainder(count); data[count] := sum MOD 256; data[count + 1] := sum DIV 256
+END Seal;
+
+PROCEDURE Requests;
+VAR i, sum: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(written) - 1 DO written[i] := 0 END;
+  Ask(F.TCP, 17, F.ReadHoldingRegisters, 107, 3); Encode; ASSERT(length = 12);
+  Next(258); Next(0); Next(6); Next(1103H); Next(107); Next(3);
+  Ask(F.TCP, 17, F.WriteRegister, 1, 1); written[0] := 0ABCDH; Encode; ASSERT(length = 12);
+  Next(258); Next(0); Next(6); Next(1106H); Next(1); Next(0ABCDH);
+  Ask(F.TCP, 17, F.WriteCoil, 172, 1); written[0] := 1; Encode; Next(258); Next(0); Next(6); Next(1105H); Next(172); Next(0FF00H);
+  written[0] := 0; Encode; at := 10; Next(0);
+  Ask(F.TCP, 17, F.WriteRegisters, 1, 2); written[0] := 10; written[1] := 258; Encode; ASSERT(length = 17);
+  Next(258); Next(0); Next(11); Next(1110H); Next(1); Next(2); Last(4); Next(10); Next(258);
+  (* Ten coils: on, off, on, on, off, off, on, on, on, off. The first is the lowest bit: 1100 1101 and 0000 0001. *)
+  Ask(F.TCP, 17, F.WriteCoils, 19, 10); FOR i := 0 TO 9 DO written[i] := 0 END;
+  written[0] := 1; written[2] := 1; written[3] := 1; written[6] := 1; written[7] := 1; written[8] := 1; Encode; ASSERT(length = 15);
+  Next(258); Next(0); Next(9); Next(110FH); Next(19); Next(10); Last(2); Next(0CD01H);
+  (* The longest there is, and the same on a serial line. *)
+  Ask(F.TCP, 1, F.WriteRegisters, 0, 123); Encode; ASSERT(length = 259);
+  Ask(F.TCP, 1, F.WriteCoils, 0, 1968); Encode; ASSERT(length = 259);
+  Ask(F.RTU, 17, F.WriteRegisters, 1, 2); written[0] := 10; written[1] := 258; Encode; ASSERT(length = 13);
+  Next(1110H); Next(1); Next(2); Last(4); Next(10); Next(258);
+  sum := Remainder(11); Last(sum MOD 256); Last(sum DIV 256)
+END Requests;
+
+(* Two requests for serial lines that many texts about Modbus print, with their checksums. *)
+PROCEDURE Known;
+BEGIN
+  Ask(F.RTU, 1, F.ReadHoldingRegisters, 0, 10); Encode; ASSERT(length = 8); Next(0103H); Next(0); Next(10); Next(0C5CDH);
+  Ask(F.RTU, 17, F.ReadHoldingRegisters, 107, 3); Encode; ASSERT(length = 8); Next(1103H); Next(107); Next(3); Next(7687H);
+  (* The length may go into the request itself. *)
+  Ask(F.RTU, 1, F.ReadHoldingRegisters, 0, 10); at := 6; ASSERT(F.Encode(r, written, data, r.form) = F.Ok); ASSERT(r.form = 8);
+  Next(0C5CDH)
+END Known;
+
+PROCEDURE NoRequest;
+BEGIN
+  length := Untouched; data[0] := 77; ASSERT(F.Encode(r, written, data, length) = F.BadRequest);   (* no such request *)
+  ASSERT((length = Untouched) & (data[0] = 77)); part.start := 0; part.count := 0; wanted := Untouched;
+  ASSERT((F.Decode(r, values, data, part, wanted, exception) = F.BadRequest) & (wanted = Untouched))
+END NoRequest;
+
+(* `most` can be asked for, up to the last register, but not one more and not beyond the end. *)
+PROCEDURE Limit(function, most: INTEGER);
+BEGIN
+  Ask(F.TCP, 0, function, 65536 - most, most); Encode; r.start := r.start + 1; NoRequest;
+  Ask(F.TCP, 0, function, 0, most + 1); NoRequest; r.count := 0; NoRequest; r.count := 1; r.start := -1; NoRequest
+END Limit;
+
+PROCEDURE Refusals;
+VAR few: ARRAY 2 OF INTEGER; short: ARRAY 11 OF BYTE; none: F.Request; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(written) - 1 DO written[i] := 0 END;
+  Limit(F.ReadCoils, 2000); Limit(F.ReadDiscreteInputs, 2000); Limit(F.ReadHoldingRegisters, 125); Limit(F.ReadInputRegisters, 125);
+  Limit(F.WriteCoil, 1); Limit(F.WriteRegister, 1); Limit(F.WriteCoils, 1968); Limit(F.WriteRegisters, 123);
+  r := none; NoRequest; Ask(F.TCP, 1, 7, 0, 1); NoRequest; Ask(F.TCP, 256, 3, 0, 1); NoRequest; Ask(F.TCP, -1, 3, 0, 1); NoRequest;
+  Ask(F.RTU, 0, 3, 0, 1); NoRequest; Ask(F.RTU, 248, 3, 0, 1); NoRequest; Ask(3, 1, 3, 0, 1); NoRequest;
+  Ask(F.TCP, 1, 3, 0, 1); r.sequence := 65536; NoRequest;
+  (* Values that are no 16 bits, or no bits. *)
+  few[0] := 1; few[1] := 65536; length := Untouched;
+  Ask(F.TCP, 1, F.WriteRegisters, 0, 2); ASSERT(F.Encode(r, few, data, length) = F.BadRequest);   (* a value *)
+  few[1] := -1; ASSERT(F.Encode(r, few, data, length) = F.BadRequest);   (* a value *)
+  few[1] := 2; ASSERT(F.Encode(r, few, data, length) = F.Ok);
+  r.function := F.WriteCoils; length := Untouched; ASSERT(F.Encode(r, few, data, length) = F.BadRequest);   (* 2 is no coil *)
+  few[1] := 1; ASSERT(F.Encode(r, few, data, length) = F.Ok);
+  r.count := 3; length := Untouched; ASSERT(F.Encode(r, few, data, length) = F.BadRequest);
+  Ask(F.TCP, 1, F.ReadInputRegisters, 0, 3); ASSERT(F.Encode(r, few, short, length) = F.BadRequest);
+  part.start := 0; part.count := 0; ASSERT(F.Decode(r, few, data, part, wanted, exception) = F.BadRequest);
+  part.start := 250; part.count := 11; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadRequest);
+  ASSERT(length = Untouched)
+END Refusals;
+
+(* The answer in the first `count` bytes of `data`, arriving byte by byte. *)
+PROCEDURE Collect(count, expected: INTEGER);
+VAR status, had, i, before: INTEGER;
+BEGIN
+  part.start := 0; had := 0; exception := 0; wanted := 0; values[0] := Untouched;
+  IF r.function >= F.WriteCoil THEN FOR i := 0 TO r.count - 1 DO values[i] := written[i] END END; before := values[0];
+  FOR i := 0 TO count - 1 DO
+    part.count := i;
+    status := F.Decode(r, values, data, part, wanted, exception);
+    ASSERT((status = F.NeedMore) & (wanted > part.count) & (wanted <= count));   (* not yet *)
+    ASSERT((wanted >= had) & (values[0] = before)); had := wanted
+  END;
+  part.count := count; ASSERT(had = count);
+  ASSERT(F.Decode(r, values, data, part, wanted, exception) = expected)   (* complete *)
+END Collect;
+
+(* The answer to `r` with these bytes after the function. *)
+PROCEDURE Head(size: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := 0;
+  IF r.form = F.TCP THEN data[0] := 1; data[1] := 2; data[2] := 0; data[3] := 0; data[4] := 0; data[5] := size + 2; at := 6 END;
+  data[at] := r.unit; data[at + 1] := r.function
+RETURN at + 2
+END Head;
+
+PROCEDURE Answers(form: INTEGER);
+VAR at, end, i: INTEGER; bits: ARRAY 10 OF BOOLEAN;
+BEGIN
+  Ask(form, 17, F.ReadHoldingRegisters, 107, 2); at := Head(5); end := at + 5 + 2 * ORD(form = F.RTU);
+  data[at] := 4; data[at + 1] := 2; data[at + 2] := 43; data[at + 3] := 255; data[at + 4] := 254; Seal(at + 5);
+  Collect(end, F.Ok); ASSERT((values[0] = 555) & (values[1] = 65534));
+  Ask(form, 17, F.ReadCoils, 19, 10); at := Head(3); end := at + 3 + 2 * ORD(form = F.RTU);
+  data[at] := 2; data[at + 1] := 0CDH; data[at + 2] := 1; Seal(at + 3); Collect(end, F.Ok);
+  FOR i := 0 TO 9 DO bits[i] := values[i] = 1; ASSERT((values[i] = 0) OR bits[i]) END;
+  ASSERT(bits[0] & ~bits[1] & bits[2] & bits[3] & ~bits[4] & ~bits[5] & bits[6] & bits[7] & bits[8] & ~bits[9]);
+  (* Written: the answer repeats the place and the value, or how many. *)
+  Ask(form, 17, F.WriteCoil, 172, 1); written[0] := 1; at := Head(4); end := at + 4 + 2 * ORD(form = F.RTU);
+  data[at] := 0; data[at + 1] := 172; data[at + 2] := 255; data[at + 3] := 0; Seal(at + 4); Collect(end, F.Ok);
+  values[0] := 0; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* it switched the other way *)
+  Ask(form, 17, F.WriteRegisters, 1, 2); at := Head(4); end := at + 4 + 2 * ORD(form = F.RTU);
+  data[at] := 0; data[at + 1] := 1; data[at + 2] := 0; data[at + 3] := 2; Seal(at + 4); Collect(end, F.Ok);
+  data[at + 3] := 1; Seal(at + 4); ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* only one *)
+  data[at + 3] := 2; data[at + 1] := 9; Seal(at + 4); ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* at another place *)
+  (* Refused. *)
+  Ask(form, 17, F.ReadInputRegisters, 0, 100); at := Head(1); end := at + 1 + 2 * ORD(form = F.RTU);
+  data[at - 1] := 132; data[at] := 2; Seal(at + 1); Collect(end, F.Exception); ASSERT((exception = 2) & (values[0] = Untouched));
+  (* An answer of more bytes than expected. *)
+  Ask(form, 17, F.ReadHoldingRegisters, 107, 1); at := Head(5); data[at] := 4; Seal(at + 5); part.count := at + 5 + 2 * ORD(form = F.RTU);
+  ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer)
+END Answers;
+
+(* The largest and smallest numbers in every field, and in the place of the answer. *)
+PROCEDURE Extremes;
+VAR k, x: INTEGER;
+BEGIN
+  FOR k := 0 TO 1 DO
+    x := Huge; IF k = 1 THEN x := -Huge - 1 END;
+    Ask(x, 1, 3, 0, 1); NoRequest; Ask(F.TCP, x, 3, 0, 1); NoRequest; Ask(F.RTU, x, 3, 0, 1); NoRequest; Ask(F.TCP, 1, x, 0, 1); NoRequest;
+    Ask(F.TCP, 1, 3, x, 1); NoRequest; Ask(F.TCP, 1, 3, 0, x); NoRequest; Ask(F.TCP, 1, 3, x, x); NoRequest;
+    Ask(F.TCP, 1, 3, 0, 1); r.sequence := x; NoRequest;
+    Ask(F.TCP, 1, 3, 0, 1); part.start := x; part.count := 1; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadRequest);
+    part.start := 0; part.count := x; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadRequest);
+    part.start := x; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadRequest);
+    Ask(F.TCP, 1, F.WriteRegister, 0, 1); values[0] := x; part.start := 0; part.count := 12; length := Untouched;
+    ASSERT(F.Encode(r, values, data, length) = F.BadRequest);
+    ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadRequest);   (* no such value *)
+    r.function := F.WriteCoil; ASSERT(F.Encode(r, values, data, length) = F.BadRequest);
+    ASSERT((F.Decode(r, values, data, part, wanted, exception) = F.BadRequest) & (length = Untouched))
+  END
+END Extremes;
+
+(* Every number of values that can be read, with the answer in the middle of an array. *)
+PROCEDURE Lengths(form: INTEGER);
+VAR function, count, most, size, begin, end, i, status: INTEGER; src: ARRAY 300 OF BYTE; part: Bytes.Range;
+BEGIN
+  FOR function := F.ReadCoils TO F.ReadInputRegisters DO
+    most := 125; IF function <= F.ReadDiscreteInputs THEN most := 2000 END;
+    FOR count := 1 TO most DO
+      Ask(form, 17, function, 65536 - count, count); size := 2 * count; IF most = 2000 THEN size := (count + 7) DIV 8 END;
+      begin := Head(1 + size); data[begin] := size; FOR i := 1 TO size DO data[begin + i] := (count + 37 * i) MOD 256 END;
+      end := begin + 1 + size; IF form = F.RTU THEN Seal(end); INC(end, 2) END;
+      ASSERT(end <= F.MaxFrame - 4 * ORD(form = F.RTU));
+      FOR i := 0 TO end - 1 DO src[40 + i] := data[i] END; part.start := 40; part.count := end;
+      IF count < LEN(values) THEN values[count] := Untouched END;
+      status := F.Decode(r, values, src, part, wanted, exception); ASSERT(status = F.Ok);   (* every length *)
+      FOR i := 0 TO count - 1 DO
+        IF most = 2000 THEN ASSERT(values[i] = ASR(data[begin + 1 + i DIV 8], i MOD 8) MOD 2)
+        ELSE ASSERT(values[i] = 256 * data[begin + 1 + 2 * i] + data[begin + 2 + 2 * i]) END
+      END;
+      IF count < LEN(values) THEN ASSERT(values[count] = Untouched) END;
+      DEC(part.count); wanted := 0; ASSERT((F.Decode(r, values, src, part, wanted, exception) = F.NeedMore) & (wanted = end))   (* one byte is missing *)
+    END
+  END
+END Lengths;
+
+(* Answers with everything in order, but for another request. That is seen as soon as it can be, without waiting for bytes that never come. *)
+PROCEDURE Wrong;
+VAR at: INTEGER;
+BEGIN
+  Ask(F.RTU, 17, F.ReadHoldingRegisters, 0, 3); at := Head(3); data[at] := 2; data[at + 1] := 1; data[at + 2] := 2; Seal(at + 3);
+  part.start := 0; part.count := 3; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* fewer registers *)
+  data[at] := 8; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* more registers *)
+  Ask(F.TCP, 17, F.ReadHoldingRegisters, 0, 3); at := Head(5); data[at] := 4;
+  part.count := 8; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* a shorter frame *)
+  at := Head(7); data[at] := 4; part.count := 9; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* another count *)
+  data[at] := 6; data[3] := 1; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer); data[3] := 0;   (* another protocol *)
+  data[at] := 6; data[4] := 255; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer); data[4] := 0;
+  (* Two answers at once: the first one is there, both together are none. *)
+  data[15] := 1; data[16] := 2; part.count := 15; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.Ok);
+  part.count := 17; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* two at once *)
+  (* No reason, and a refusal of another function. *)
+  at := Head(1); data[at - 1] := 131; data[at] := 0; part.count := 9; exception := Untouched;
+  ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* no reason *)
+  data[at] := 2; data[at - 1] := 132; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer); ASSERT(exception = Untouched);
+  data[at - 1] := 131; ASSERT((F.Decode(r, values, data, part, wanted, exception) = F.Exception) & (exception = 2));
+  data[5] := 4; part.count := 8; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* a refusal is not longer *)
+  data[5] := 2; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer)
+END Wrong;
+
+(* Bytes and requests by chance, half of them with a head that fits. Nothing traps, and what is not Ok changes nothing. *)
+PROCEDURE Anything;
+VAR k, i, status, at: INTEGER; functions: ARRAY 8 OF INTEGER;
+BEGIN
+  FOR i := 0 TO 5 DO functions[i] := i + 1 END; functions[6] := 15; functions[7] := 16;
+  FOR k := 1 TO 100000 DO
+    Ask(F.TCP + Random.Next(seed) MOD 2, 17, functions[Random.Next(seed) MOD 8], Random.Next(seed) MOD 65000, 1);
+    IF r.function IN {1 .. 4, 15, 16} THEN r.count := 1 + Random.Next(seed) MOD 16 END;
+    FOR i := 0 TO 39 DO data[i] := Random.Next(seed) MOD 256 END;
+    IF ODD(k) THEN at := Head(Random.Next(seed) MOD 40); IF k MOD 4 = 1 THEN data[at - 1] := data[at - 1] + 128 END END;
+    FOR i := 0 TO 15 DO values[i] := Random.Next(seed) MOD 2 END; values[0] := 1; wanted := Untouched; exception := Untouched;
+    part.start := Random.Next(seed) MOD 3 DIV 2; part.count := Random.Next(seed) MOD 40;
+    status := F.Decode(r, values, data, part, wanted, exception);
+    ASSERT((status >= F.Ok) & (status <= F.OtherAnswer) & (status # F.BadRequest));
+    ASSERT((status = F.NeedMore) = (wanted # Untouched)); ASSERT((status = F.Exception) = (exception # Untouched));
+    IF status = F.NeedMore THEN ASSERT((wanted > part.count) & (wanted <= F.MaxFrame)) END;
+    IF status # F.Ok THEN ASSERT(values[0] = 1) END
+  END
+END Anything;
+
+(* One changed byte: never an answer, except in the values over TCP, which has its own checksums below. *)
+PROCEDURE Damaged;
+VAR i, k, at, old, expected: INTEGER;
+BEGIN
+  Ask(F.RTU, 17, F.ReadHoldingRegisters, 0, 3); at := Head(7); data[at] := 6; FOR i := 1 TO 6 DO data[at + i] := 40 * i END; Seal(9); Collect(11, F.Ok);
+  FOR i := 0 TO 10 DO
+    old := data[i];
+    FOR k := 1 TO 255 DO
+      data[i] := (old + k) MOD 256; values[0] := Untouched;
+      ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer); ASSERT(values[0] = Untouched)   (* damaged *)
+    END;
+    data[i] := old
+  END;
+  Ask(F.TCP, 17, F.ReadHoldingRegisters, 0, 3); at := Head(7); data[at] := 6; Collect(15, F.Ok);
+  FOR i := 0 TO 8 DO
+    old := data[i]; expected := F.BadAnswer; IF i <= 1 THEN expected := F.OtherAnswer END;      (* the first two are the number of the request *)
+    FOR k := 1 TO 255 DO
+      data[i] := (old + k) MOD 256; ASSERT(F.Decode(r, values, data, part, wanted, exception) = expected)   (* another answer *)
+    END;
+    data[i] := old
+  END;
+  (* An answer to another request is known by its number, and is complete when its own length says so. *)
+  data[1] := 3; data[4] := 0; data[5] := 254; Collect(260, F.OtherAnswer); data[5] := 3; Collect(9, F.OtherAnswer);
+  part.count := 10; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* more than it *)
+  part.count := 8; data[5] := 2; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer);   (* no frame is so short *)
+  data[5] := 255; ASSERT(F.Decode(r, values, data, part, wanted, exception) = F.BadAnswer)   (* no frame is so long *)
+END Damaged;
+
+PROCEDURE Real(high, low: INTEGER; x: REAL);
+VAR h, l: INTEGER;
+BEGIN ASSERT(V.Real32(high, low) = x); ASSERT(V.FromReal32(x, h, l) & (h = high) & (l = low))   (* a real number *)
+END Real;
+
+PROCEDURE NoReal(x: REAL);
+VAR h, l: INTEGER;
+BEGIN h := Untouched; l := Untouched; ASSERT(~V.FromReal32(x, h, l)); ASSERT((h = Untouched) & (l = Untouched))
+END NoReal;
+
+PROCEDURE Nearest(x: REAL; high, low: INTEGER);
+VAR h, l: INTEGER;
+BEGIN ASSERT(V.FromReal32(x, h, l) & (h = high) & (l = low))   (* the nearest *)
+END Nearest;
+
+PROCEDURE Numbers;
+VAR i, h, l, high, low: INTEGER; x, small: REAL;
+BEGIN
+  FOR i := -32768 TO 32767 DO ASSERT(V.FromSigned16(i, h) & (h >= 0) & (h <= 65535) & (V.Signed16(h) = i)) END;
+  ASSERT((V.Signed16(Huge) = -1) & (V.Signed16(-Huge - 1) = 0) & (V.Signed32(Huge, Huge) = -1) & (V.Signed32(1, 65536) = 65536) & (V.Signed32(1, -1) = 131071) & (V.Unsigned32(-Huge - 1, Huge) = 65535));   (* sixteen bits *)
+  x := V.Real32(-Huge - 1, Huge); ASSERT(x > 0.0); ASSERT(~V.FromSigned16(Huge, h) & ~V.FromInteger32(Huge, h, l) & ~V.FromInteger32(-Huge - 1, h, l));
+  h := Untouched; ASSERT(~V.FromSigned16(32768, h) & ~V.FromSigned16(-32769, h) & (h = Untouched));
+  ASSERT((V.Signed16(65535) = -1) & (V.Unsigned32(1, 2) = 65538) & (V.Signed32(65535, 65534) = -2) & (V.Unsigned32(65535, 65535) = 4294967295));
+  ASSERT(V.FromInteger32(-2, h, l) & (h = 65535) & (l = 65534)); ASSERT(V.FromInteger32(4294967295, h, l) & (h = 65535) & (l = 65535));
+  h := Untouched; ASSERT(~V.FromInteger32(4294967296, h, l) & ~V.FromInteger32(-2147483649, h, l) & (h = Untouched));
+  (* 230.5 is 1.80078125 times 128: exponent 134, digits 1100 1101. *)
+  Real(4366H, 8000H, 230.5); Real(3F80H, 0, 1.0); Real(0C000H, 0, -2.0); Real(0, 0, 0.0); Real(7F7FH, 0FFFFH, 340282346638528859811704183484516925440.0);
+  small := 1.0; FOR i := 1 TO 149 DO small := small / 2.0 END;       (* the smallest there is *)
+  Real(0, 1, small); Real(80H, 0, small * 8388608.0); Real(7FH, 0FFFFH, small * 8388607.0);
+  Nearest(small / 2.0, 0, 0); Nearest(small * 0.75, 0, 1); Nearest(small * 1.5, 0, 2); Nearest(small * 2.5, 0, 2); Nearest(small * 8388607.5, 80H, 0);
+  Nearest(small / 1.0E30, 0, 0); Nearest(-small / 1.0E30, 8000H, 0);
+  (* 1 and a half of the last digit is between two numbers, and goes to the even one. *)
+  Nearest(1.0 + 1.0 / 16777216.0, 3F80H, 0); Nearest(1.0 + 3.0 / 16777216.0, 3F80H, 2); Nearest(1.0 + 1.1 / 16777216.0, 3F80H, 1);
+  Nearest(2.0 - 1.0 / 16777216.0, 4000H, 0); Nearest(0.1, 3DCCH, 0CCCDH);
+  NoReal(1.0E39); NoReal(-1.0E300); NoReal(V.Real32(7F80H, 0)); NoReal(V.Real32(7FC0H, 0));
+  x := V.Real32(7FC0H, 0); ASSERT(x # x); ASSERT(~Math.IsFinite(x));   (* not a number *)
+  x := V.Real32(7F80H, 0); ASSERT((x = x) & (x > 1.0E300) & ~Math.IsFinite(x)); x := V.Real32(0FF80H, 0); ASSERT((x < -1.0E300) & ~Math.IsFinite(x));
+  FOR i := 1 TO 200000 DO
+    high := Random.Next(seed) MOD 65536; low := Random.Next(seed) MOD 65536;
+    IF high DIV 128 MOD 256 # 255 THEN x := V.Real32(high, low); ASSERT(V.FromReal32(x, h, l) & (h = high) & (l = low)) END   (* there and back *)
+  END
+END Numbers;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Random.Seed(seed, 1979);
+  Requests; Known; Refusals; Extremes; Answers(F.TCP); Answers(F.RTU); Lengths(F.TCP); Lengths(F.RTU); Wrong; Damaged; Anything; Numbers
+RETURN 0
+END main;
+END Main.

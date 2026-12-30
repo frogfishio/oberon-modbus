@@ -1,0 +1,23 @@
+MODULE Main;
+IMPORT Modbus, Con := IO.Console;
+
+CONST
+  Heater = 3;                      (* its number on the serial line, behind a gateway *)
+  Setpoint = 40; Wanted = 215;     (* register 40041 in the manual: 21.5 degrees *)
+
+VAR line: Modbus.Connection; options: Modbus.Options; now: ARRAY 1 OF INTEGER; status, ignored: INTEGER; answer: STRING;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Modbus.Defaults(options); options.unit := Heater;
+  status := Modbus.OpenWith(line, "127.0.0.1:1502", options);
+  IF status = Modbus.Ok THEN status := Modbus.WriteRegister(line, Setpoint, Wanted) END;
+  answer := Modbus.Describe(status);
+  IF status = Modbus.Ok THEN ignored := Con.PrintLine("set")
+  ELSIF ~Modbus.MayHaveWritten(line) THEN ignored := Con.PrintLine("not set: " + answer)
+  ELSIF (Modbus.ReadHoldingRegisters(line, Setpoint, now) = Modbus.Ok) & (now[0] = Wanted) THEN ignored := Con.PrintLine("set, but " + answer)
+  ELSE ignored := Con.PrintLine("nobody knows, look at the heater: " + answer) END;
+  Modbus.Close(line);
+  RETURN 0
+END main;
+END Main.

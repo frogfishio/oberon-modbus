@@ -1,0 +1,402 @@
+(*! Do you want to read or set values in a controller, meter or inverter over the network, and it speaks Modbus? This is it. It has no serial
+    lines; a device on one can be reached through a converter to the network. *)
+(** A client for Modbus over TCP. Open a Connection, read and write registers and bits, and Close it.
+
+    A register is a number from 0 to 65535; Modbus.Values turns one or two of them into other numbers. `start` is the number that goes over the
+    network, from 0 on. Many manuals write 40001 for holding register 0, and 30001 for input register 0: take off 40001 or 30001.
+
+    How many are read or written is the length of your array, in one request. What does not fit into one request is refused, not split.
+
+    Every call waits for the answer, but at most `timeoutMillis`; in RTUForm, if it has to connect again, at most twice as long. After NoConnection,
+    Timeout, Lost and BadAnswer the next call connects again by itself.
+
+    Take TCPForm if you can. In RTUForm nothing in an answer tells which request it belongs to: an answer that comes very late can be taken for
+    the next one. See `quietMillis` in Options.
+
+    **No request is ever sent twice, and a write without an answer is uncertain**: the device may have done it or not. MayHaveWritten tells.
+    Only you know whether it is safe to write again.
+
+    **Modbus has no password and no encryption.** Whoever reaches the device can set it, and whoever is in between can change every value. *)
+MODULE Modbus;
+IMPORT F := Modbus.Frames, TCP := Net.TCP, IP := Net.IP, S := Net.Status, E := Host.Events, Host, Bytes, IO, Text;
+
+CONST
+  (** Done. After all other statuses your arrays are unchanged. *)
+  Ok* = 0;
+  (** Too many or no values, registers beyond 65535, or a value that is not from 0 to 65535. Nothing was sent. *)
+  InvalidRange* = 1;
+  (** Open: the address is not a number like 192.168.1.10 or 192.168.1.10:502. *)
+  InvalidAddress* = 2;
+  (** OpenWith: an option that cannot be, or that does not fit the form. If you have only set `timeoutMillis`, to 1500 or less, for RTUForm: set
+      `quietMillis` too, to less than that, but more than the slowest answer takes. *)
+  InvalidOption* = 3;
+  (** Open was never called or did not succeed, or Close was called. Nothing was sent. *)
+  Closed* = 4;
+  (** Open: this variable has an open connection already. It is still open. *)
+  Busy* = 5;
+  (** There is no usable connection: the device cannot be reached; or, in RTUForm, its line did not become silent within `timeoutMillis`. Nothing
+      was sent. *)
+  NoConnection* = 6;
+  (** No complete answer in time. If this was to write, it may have been done, or may still be done: ask MayHaveWritten. *)
+  Timeout* = 7;
+  (** The connection broke before the answer was complete, or the system can no longer watch it. If this was to write, it may have been done: ask
+      MayHaveWritten. *)
+  Lost* = 8;
+  (** The answer does not belong to the request, or is damaged. If this was to write, it may have been done: ask MayHaveWritten. If every call in
+      RTUForm ends like this, the line may echo: see `echoes` in Options. *)
+  BadAnswer* = 9;
+  (** The device refuses. ExceptionCode says why. For some reasons a write may have been done all the same: ask MayHaveWritten. *)
+  Refused* = 10;
+
+  (** Form: Modbus TCP, the default. *)
+  TCPForm* = F.TCP;
+  (** Form: as on a serial line, but over a TCP connection. Some converters want this. It needs a `unit` from 1 to 247. *)
+  RTUForm* = F.RTU;
+
+TYPE
+  (** For OpenWith. Call Defaults, then change what you need.
+
+      `timeoutMillis`: how long a call may take, connecting included, 1 to 2147483647; default 3000. More than the slowest device needs. In RTUForm
+      a call that connects again, as after every failed one, has this time once to connect and to find the line silent, and then once more for the
+      request and its answer. So it can take up to twice as long. In RTUForm it must be more than `quietMillis`: for 1500 or less, set that too.
+      `unit`: which device behind the address, 0 to 255. The default is 255, because a device with a TCP address of its own is the only one there,
+      and 255 asks for the device at the address itself; its answer may have any number. Some want 0 instead, which then means the same.
+      Behind a gateway to a serial line you must give the number that the device has there, 1 to 247, and only an answer with that number is taken;
+      with 255 the gateway does not know whom to ask. Do not give 0 to a gateway: on a serial line it means all devices, and none answers.
+      `form`: TCPForm or RTUForm; default TCPForm.
+
+      Only for RTUForm:
+      `quietMillis`: a new connection listens until nothing has come for so long, and throws away what does, before the first request. Every failed
+      call is followed by a new connection, so this keeps a late answer from being taken for the next one, if it comes before the line has been
+      silent for so long. One that comes later, while a call waits, can still be taken for the answer to that call, however old it is. So the safe
+      value is more than the slowest answer takes. From 0 to less than `timeoutMillis`, or OpenWith says InvalidOption. Default 1500, for devices
+      that answer within about a second. The cost: Open, and each call that connects again, as after every failed one, wait at least so long.
+      TCPForm waits for nothing.
+      `echoes`: TRUE if the converter also sends back what it gets, before the answer. Without this every other call says BadAnswer on such a line,
+      but WriteRegister and WriteCoil say Ok although no device has answered. Default FALSE; with TCPForm it must be FALSE. *)
+  Options* = RECORD timeoutMillis*, unit*, form*, quietMillis*: INTEGER; echoes*: BOOLEAN END;
+  (** A connection to one device, or to all behind a gateway: see SetUnit. Do not copy one that is open. *)
+  Connection* = RECORD
+    open, linked, uncertain: BOOLEAN; remote: IP.Endpoint; options: Options; sequence, exception, until, interest: INTEGER;
+    stream: TCP.Stream; events: E.Handle
+  END;
+
+(** Set all options to their defaults. *)
+PROCEDURE Defaults*(VAR o: Options);
+BEGIN
+  o.timeoutMillis := 3000;     (* LIMITS.md#default-times *)
+  o.quietMillis := 1500;       (* LIMITS.md#default-times *)
+  o.unit := 255; o.form := TCPForm; o.echoes := FALSE
+END Defaults;
+
+PROCEDURE Unlink(VAR c: Connection);
+VAR ignored: INTEGER;
+BEGIN IF c.linked THEN ignored := TCP.Close(c.stream); ignored := E.Close(c.events); c.linked := FALSE END
+END Unlink;
+
+PROCEDURE Start(VAR c: Connection);
+BEGIN c.until := Host.Monotonic() + c.options.timeoutMillis * 1000000
+END Start;
+
+(* Wait until the stream is ready or the time of the call is over: Ok, look again; or Timeout. Lost if the system refuses to watch the stream for
+   this: then nothing would wake the call, and it would only seem that the device does not answer. *)
+PROCEDURE Await(VAR c: Connection; interest: INTEGER): INTEGER;
+VAR status, left, token, flags, ignored: INTEGER;
+BEGIN
+  status := Ok; left := c.until - Host.Monotonic();
+  IF left <= 0 THEN status := Timeout
+  ELSIF interest # c.interest THEN
+    IF TCP.Modify(c.events, c.stream, interest, 1) = IO.Ok THEN c.interest := interest ELSE status := Lost END
+  END;
+  IF status = Ok THEN ignored := E.Wait(c.events, (left + 999999) DIV 1000000, token, flags) END
+RETURN status
+END Await;
+
+(* In the form RTU nothing in an answer tells which request it belongs to, and a converter may pass on what a device says late to whoever is
+   connected then. So a new connection first listens until nothing has come for `quietMillis`, and throws away what does. FALSE if that does not
+   happen before the time of the call is over. If it does, that time begins anew: a slow device needs all of it for its answer. *)
+PROCEDURE Silent(VAR c: Connection): BOOLEAN;
+VAR limit, end, now, code, n: INTEGER; waste: ARRAY F.MaxFrame OF BYTE; silent, over: BOOLEAN;
+BEGIN
+  limit := c.until; end := Host.Monotonic() + c.options.quietMillis * 1000000; silent := FALSE; over := FALSE;
+  REPEAT
+    now := Host.Monotonic(); code := TCP.ReadSome(c.stream, waste, 0, LEN(waste), n);      (* first the time, then the look *)
+    IF code = IO.Ok THEN end := Host.Monotonic() + c.options.quietMillis * 1000000; over := end > limit
+    ELSIF code # IO.WouldBlock THEN over := TRUE
+    ELSIF now >= end THEN silent := TRUE
+    ELSIF end > limit THEN over := TRUE
+    ELSE c.until := end; over := Await(c, TCP.Readable) = Lost END
+  UNTIL silent OR over;
+  Start(c)
+RETURN silent
+END Silent;
+
+(* Connect if there is no connection. TRUE if there is one now. *)
+PROCEDURE Link(VAR c: Connection): BOOLEAN;
+VAR status, n: INTEGER; byte: ARRAY 1 OF BYTE;
+BEGIN
+  IF c.linked THEN
+    (* Many devices close a connection that was quiet for a while, and bytes that nobody asked for must not become the next answer. Nothing of
+       this request is on its way yet, so a new connection does no harm. *)
+    IF TCP.ReadSome(c.stream, byte, 0, 1, n) # IO.WouldBlock THEN Unlink(c) END
+  END;
+  IF ~c.linked & (S.FromHost(E.Create(c.events)) = IO.Ok) THEN
+    status := TCP.Connect(c.stream, c.remote);
+    IF (status = IO.Ok) OR (status = IO.WouldBlock) THEN
+      c.linked := TRUE; c.interest := TCP.Writable;
+      IF TCP.Watch(c.events, c.stream, TCP.Writable, 1) # IO.Ok THEN status := IO.Failed END;
+      WHILE status = IO.WouldBlock DO IF Await(c, TCP.Writable) = Ok THEN status := TCP.Finish(c.stream) ELSE status := IO.Failed END END;
+      IF status = IO.Ok THEN status := TCP.SetNoDelay(c.stream, TRUE) END;
+      IF (status = IO.Ok) & (c.options.form = RTUForm) & ~Silent(c) THEN status := IO.Failed END;
+      IF status # IO.Ok THEN Unlink(c) END
+    ELSE status := E.Close(c.events) END
+  END
+RETURN c.linked
+END Link;
+
+PROCEDURE Possible(form, unit: INTEGER): BOOLEAN;
+VAR r: F.Request; none: ARRAY 1 OF INTEGER; data: ARRAY F.MaxFrame OF BYTE; length: INTEGER;
+BEGIN r.form := form; r.unit := unit; r.function := F.ReadHoldingRegisters; r.count := 1
+RETURN F.Encode(r, none, data, length) = F.Ok
+END Possible;
+
+(** Connect to a device, with options. `address` is a number like 192.168.1.10, or 192.168.1.10:1502 if the port is not 502; for IPv6
+    [2001:db8::1]:502. Names are not looked up. Ok, or InvalidAddress, InvalidOption or NoConnection; then `c` is
+    not open. Or Busy; then `c` stays open as it was. *)
+PROCEDURE OpenWith*(VAR c: Connection; address: STRING; o: Options): INTEGER;
+VAR status: INTEGER; plain: IP.Address; remote: IP.Endpoint;
+BEGIN
+  c.exception := 0; c.uncertain := FALSE;
+  IF c.open THEN status := Busy
+  ELSIF ~(IP.Parse(address, plain) & IP.MakeEndpoint(plain, 502, remote)) & ~IP.ParseEndpoint(address, remote) OR (IP.Port(remote) = 0) THEN status := InvalidAddress
+  ELSIF ~Possible(o.form, o.unit) OR (o.timeoutMillis < 1) OR (o.timeoutMillis > 2147483647) OR (o.quietMillis < 0)   (* LIMITS.md#longest-wait *)
+     OR (o.form = RTUForm) & (o.quietMillis >= o.timeoutMillis) OR (o.form = TCPForm) & o.echoes THEN
+    status := InvalidOption
+  ELSE
+    c.remote := remote; c.options := o; Start(c);
+    c.open := Link(c); IF c.open THEN status := Ok ELSE status := NoConnection END
+  END
+RETURN status
+END OpenWith;
+
+(** Connect to a device like OpenWith, with the defaults: `Open(c, "192.168.1.10")`. *)
+PROCEDURE Open*(VAR c: Connection; address: STRING): INTEGER;
+VAR o: Options;
+BEGIN Defaults(o)
+RETURN OpenWith(c, address, o)
+END Open;
+
+(** End the connection. You can call it at any time, also twice, and then open the variable again. *)
+PROCEDURE Close*(VAR c: Connection);
+BEGIN Unlink(c); c.open := FALSE
+END Close;
+
+(*! I have several devices behind one gateway. Do I need a connection for each? No. *)
+(** Ask another device behind the same address from now on: 0 to 255, or 1 to 247 in RTUForm. Ok; or Closed, or InvalidOption, and nothing is
+    changed. Nothing is sent. MayHaveWritten and ExceptionCode still tell of the call before. *)
+PROCEDURE SetUnit*(VAR c: Connection; unit: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := InvalidOption;
+  IF ~c.open THEN status := Closed ELSIF Possible(c.options.form, unit) THEN c.options.unit := unit; status := Ok END
+RETURN status
+END SetUnit;
+
+(* Send all of it. *)
+PROCEDURE Send(VAR c: Connection; data: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR status, code, sent, n: INTEGER;
+BEGIN
+  status := Ok; sent := 0;
+  WHILE (status = Ok) & (sent < count) DO
+    code := TCP.WriteSome(c.stream, data, sent, count - sent, n);
+    IF code = IO.Ok THEN INC(sent, n)
+    ELSIF code # IO.WouldBlock THEN status := Lost
+    ELSE status := Await(c, TCP.Writable) END
+  END
+RETURN status
+END Send;
+
+(* Get some bytes, but not more than `wanted` in all. Ok, Lost or Timeout. *)
+PROCEDURE Receive(VAR c: Connection; VAR data: ARRAY OF BYTE; VAR have: INTEGER; wanted: INTEGER): INTEGER;
+VAR status, code, n: INTEGER;
+BEGIN
+  status := Ok;
+  REPEAT
+    code := TCP.ReadSome(c.stream, data, have, wanted - have, n);
+    IF code = IO.Ok THEN INC(have, n)
+    ELSIF code # IO.WouldBlock THEN status := Lost
+    ELSE status := Await(c, TCP.Readable) END
+  UNTIL (code = IO.Ok) OR (status # Ok)
+RETURN status
+END Receive;
+
+(* On a line that echoes, the request comes back before the answer. *)
+PROCEDURE SkipEcho(VAR c: Connection; request: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR echo: ARRAY F.MaxFrame OF BYTE; status, have, i: INTEGER;
+BEGIN
+  status := Ok; have := 0;
+  WHILE (status = Ok) & (have < count) DO status := Receive(c, echo, have, count) END;
+  IF status = Ok THEN FOR i := 0 TO count - 1 DO IF echo[i] # request[i] THEN status := BadAnswer END END END
+RETURN status
+END SkipEcho;
+
+(* Exceptions with which a device says that it has not begun: no such function, register or value, busy, no way to the device. *)
+PROCEDURE NotDone(exception: INTEGER): BOOLEAN;
+RETURN (exception >= 1) & (exception <= 3) OR (exception = 6) OR (exception = 10)   (* LIMITS.md#fixed-by-the-standard *)
+END NotDone;
+
+(* One request and its answer. `values` holds what to write, or gets what was read. *)
+PROCEDURE Ask(VAR c: Connection; function, start, count: INTEGER; VAR values: ARRAY OF INTEGER): INTEGER;
+VAR r: F.Request; data: ARRAY F.MaxFrame OF BYTE; part: Bytes.Range; status, code, length, wanted: INTEGER;
+BEGIN
+  c.exception := 0; c.uncertain := FALSE;
+  r.form := c.options.form; r.unit := c.options.unit; r.function := function; r.start := start; r.count := count;
+  r.sequence := (c.sequence + 65535) MOD 65536;       (* from the last number on, so that every program meets the step to 0 at once *)
+  IF ~c.open THEN status := Closed
+  ELSIF F.Encode(r, values, data, length) # F.Ok THEN status := InvalidRange
+  ELSE
+    Start(c); INC(c.sequence);
+    IF ~Link(c) THEN status := NoConnection
+    ELSE
+      status := Send(c, data, length);
+      IF (status = Ok) & c.options.echoes THEN status := SkipEcho(c, data, length) END;
+      code := F.NeedMore; wanted := 0;
+      WHILE (status = Ok) & (code = F.NeedMore) DO
+        IF part.count < wanted THEN status := Receive(c, data, part.count, wanted) END;
+        IF status = Ok THEN
+          code := F.Decode(r, values, data, part, wanted, c.exception);
+          (* In the form TCP an answer to another request is thrown away. Such answers without end do not make the call longer. *)
+          IF code = F.OtherAnswer THEN
+            code := F.NeedMore; part.count := 0; wanted := 0; IF Host.Monotonic() >= c.until THEN status := Timeout END
+          END
+        END
+      END;
+      IF status = Ok THEN IF code = F.Exception THEN status := Refused ELSIF code # F.Ok THEN status := BadAnswer END END;
+      IF (status # Ok) & (status # Refused) THEN Unlink(c) END;     (* a late answer must not meet the next request *)
+      c.uncertain := (function >= F.WriteCoil) & (status # Ok) & ((status # Refused) OR ~NotDone(c.exception))
+    END
+  END
+RETURN status
+END Ask;
+
+(** Read holding registers, as many as `values` is long, 1 to 125, from `start` on. *)
+PROCEDURE ReadHoldingRegisters*(VAR c: Connection; start: INTEGER; VAR values: ARRAY OF INTEGER): INTEGER;
+RETURN Ask(c, F.ReadHoldingRegisters, start, LEN(values), values)
+END ReadHoldingRegisters;
+
+(** Read input registers, as many as `values` is long, 1 to 125, from `start` on. *)
+PROCEDURE ReadInputRegisters*(VAR c: Connection; start: INTEGER; VAR values: ARRAY OF INTEGER): INTEGER;
+RETURN Ask(c, F.ReadInputRegisters, start, LEN(values), values)
+END ReadInputRegisters;
+
+(* Ask refuses a longer array than one request can have, before it looks at `bits`. So do the calls that write. *)
+PROCEDURE ReadBits(VAR c: Connection; function, start: INTEGER; VAR values: ARRAY OF BOOLEAN): INTEGER;
+VAR bits: ARRAY F.MaxValues OF INTEGER; status, i: INTEGER;
+BEGIN
+  status := Ask(c, function, start, LEN(values), bits);
+  IF status = Ok THEN FOR i := 0 TO LEN(values) - 1 DO values[i] := bits[i] = 1 END END
+RETURN status
+END ReadBits;
+
+(** Read coils, outputs that are on or off, as many as `values` is long, 1 to 2000, from `start` on. *)
+PROCEDURE ReadCoils*(VAR c: Connection; start: INTEGER; VAR values: ARRAY OF BOOLEAN): INTEGER;
+RETURN ReadBits(c, F.ReadCoils, start, values)
+END ReadCoils;
+
+(** Read discrete inputs, which are on or off, as many as `values` is long, 1 to 2000, from `start` on. *)
+PROCEDURE ReadDiscreteInputs*(VAR c: Connection; start: INTEGER; VAR values: ARRAY OF BOOLEAN): INTEGER;
+RETURN ReadBits(c, F.ReadDiscreteInputs, start, values)
+END ReadDiscreteInputs;
+
+(*! Give both numbers names, `WriteRegister(heater, Setpoint, NewValue)`. If they change places nobody notices, and the wrong register is written. *)
+(** Write one holding register. The device gets function 6. Some know only this one, others only WriteRegisters. It is sent once; if the answer is
+    missing, MayHaveWritten is TRUE. *)
+PROCEDURE WriteRegister*(VAR c: Connection; register, value: INTEGER): INTEGER;
+VAR one: ARRAY 1 OF INTEGER;
+BEGIN one[0] := value
+RETURN Ask(c, F.WriteRegister, register, 1, one)
+END WriteRegister;
+
+(** Write holding registers, all of `values`, 1 to 123, from `start` on. The device gets function 16. It is sent once; if the answer is missing,
+    MayHaveWritten is TRUE. *)
+PROCEDURE WriteRegisters*(VAR c: Connection; start: INTEGER; values: ARRAY OF INTEGER): INTEGER;
+VAR copy: ARRAY F.MaxValues OF INTEGER; i: INTEGER;
+BEGIN
+  IF LEN(values) <= LEN(copy) THEN FOR i := 0 TO LEN(values) - 1 DO copy[i] := values[i] END END
+RETURN Ask(c, F.WriteRegisters, start, LEN(values), copy)
+END WriteRegisters;
+
+(** Switch one coil on or off. The device gets function 5. Some know only this one, others only WriteCoils. It is sent once; if the answer is
+    missing, MayHaveWritten is TRUE. *)
+PROCEDURE WriteCoil*(VAR c: Connection; coil: INTEGER; on: BOOLEAN): INTEGER;
+VAR one: ARRAY 1 OF INTEGER;
+BEGIN one[0] := ORD(on)
+RETURN Ask(c, F.WriteCoil, coil, 1, one)
+END WriteCoil;
+
+(** Switch coils on or off, all of `values`, 1 to 1968, from `start` on. The device gets function 15. It is sent once; if the answer is missing,
+    MayHaveWritten is TRUE. *)
+PROCEDURE WriteCoils*(VAR c: Connection; start: INTEGER; values: ARRAY OF BOOLEAN): INTEGER;
+VAR bits: ARRAY F.MaxValues OF INTEGER; i: INTEGER;
+BEGIN
+  IF LEN(values) <= LEN(bits) THEN FOR i := 0 TO LEN(values) - 1 DO bits[i] := ORD(values[i]) END END
+RETURN Ask(c, F.WriteCoils, start, LEN(values), bits)
+END WriteCoils;
+
+(*! My write failed. Has the machine done it, and may I send it again? *)
+(** TRUE if the last call to a device was to write, did not return Ok, and the device may have done it all the same: the answer was missing, broken
+    or wrong, or the device refused for a reason that leaves it open, such as 4, 5 or 11. It may even do it later. FALSE if the last call did not
+    write or was done, if nothing was sent, or if the device refused for a reason with which, by the rules of Modbus, it has changed nothing: 1, 2,
+    3, 6 or 10. Not every device keeps the rules; one that refuses many registers may have set the first ones. Close and SetUnit do not change the
+    answer; Open starts anew.
+
+    When it is TRUE, look at the machine before you write again. Writing the same setpoint twice does no harm; starting a motor twice, or adding
+    twice, may. *)
+PROCEDURE MayHaveWritten*(c: Connection): BOOLEAN;
+RETURN c.uncertain
+END MayHaveWritten;
+
+(** Why the device refused the last call: 1 it does not know this function, 2 it has no such register or bit, 3 it does not allow a number in the
+    request, such as how many values, 4 it failed, 6 it is busy. By the rules of Modbus 3 does not mean that the device dislikes the value for a
+    register. Others are in the manual of the device. 0 if the last call did not return Refused. DescribeException gives it in words. *)
+PROCEDURE ExceptionCode*(c: Connection): INTEGER;
+RETURN c.exception
+END ExceptionCode;
+
+(** The number from ExceptionCode in words, such as "the device has no such register or bit". *)
+PROCEDURE DescribeException*(exception: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF exception = 0 THEN s := "the device did not refuse"
+  ELSIF exception = 1 THEN s := "the device does not know this function"
+  ELSIF exception = 2 THEN s := "the device has no such register or bit"
+  ELSIF exception = 3 THEN s := "the device does not allow a number in the request, such as how many values"
+  ELSIF exception = 4 THEN s := "the device failed"
+  ELSIF exception = 5 THEN s := "the device has begun, but needs more time"
+  ELSIF exception = 6 THEN s := "the device is busy"
+  ELSIF exception = 8 THEN s := "the memory of the device is damaged"
+  ELSIF exception = 10 THEN s := "the converter has no way to the device"
+  ELSIF exception = 11 THEN s := "the device behind the converter does not answer"
+  ELSE s := "the device refused for reason " + Text.FromInt(exception) END
+RETURN s
+END DescribeException;
+
+(** A status in words, such as "no complete answer in time". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF status = Ok THEN s := "no error"
+  ELSIF status = InvalidRange THEN s := "too many or no values, or a number outside 0 to 65535"
+  ELSIF status = InvalidAddress THEN s := "the address must be a number like 192.168.1.10 or 192.168.1.10:502"
+  ELSIF status = InvalidOption THEN s := "an option that cannot be, or that does not fit the form; in RTUForm quietMillis must be less than timeoutMillis, but more than the slowest answer takes"
+  ELSIF status = Closed THEN s := "the connection is not open"
+  ELSIF status = Busy THEN s := "the connection is open already"
+  ELSIF status = NoConnection THEN s := "no usable connection to the device"
+  ELSIF status = Timeout THEN s := "no complete answer in time"
+  ELSIF status = Lost THEN s := "the connection broke"
+  ELSIF status = BadAnswer THEN s := "the answer does not belong to the request"
+  ELSIF status = Refused THEN s := "the device refused"
+  ELSE s := "an unknown status" END
+RETURN s
+END Describe;
+END Modbus.

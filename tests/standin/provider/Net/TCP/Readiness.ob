@@ -1,0 +1,3 @@
+(* Nothing: the stand-in for Net.TCP is in one file. *)
+MODULE Net.TCP;
+END Net.TCP.

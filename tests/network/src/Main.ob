@@ -1,0 +1,319 @@
+(* The client against a device that this program plays itself, in a second process. The device takes requests apart with code of its own, and
+   misbehaves at some registers. No answer here was seen on a real device. *)
+MODULE Main;
+IMPORT M := Modbus, V := Modbus.Values, TCP := Net.TCP, IP := Net.IP, E := Host.Events, Host, IO, Children := Process.Children, Process, Text;
+
+CONST
+  Brief = 1000; Enough = 30000;                (* milliseconds; the first is for calls that must not end well *)
+  (* What the device does at these registers. *)
+  Refuses = 100; Silent = 200; Hangs = 201; Half = 202; Slow = 203; Other = 204; Leaves = 205; Late = 206; Stuck = 207; Fewer = 208; More = 211;
+  Twice = 214; Junk = 215; Split = 216; Drips = 700;
+  Links = 900; Writes = 901; Requests = 902; Ends = 999;
+
+VAR
+  c: M.Connection; address: STRING;
+  (* The device. *)
+  form, links, writes, requests, last: INTEGER; held: BOOLEAN; early: ARRAY 1 OF BYTE; registers: ARRAY 1000 OF INTEGER; coils: ARRAY 2000 OF BOOLEAN; stream: TCP.Stream; events: E.Handle;
+  data, answer: ARRAY 300 OF BYTE;
+
+PROCEDURE Rest(millis: INTEGER);
+VAR token, flags, until, ignored: INTEGER;
+BEGIN
+  until := Host.Monotonic() + millis * 1000000;
+  WHILE Host.Monotonic() < until DO ignored := E.Wait(events, 1, token, flags) END
+END Rest;
+
+(* Wait until the client sends something, which is kept for Take, or goes away. *)
+PROCEDURE Listen;
+VAR n, status: INTEGER;
+BEGIN
+  REPEAT status := TCP.ReadSome(stream, early, 0, 1, n); IF status = IO.WouldBlock THEN Rest(1) END UNTIL status # IO.WouldBlock;
+  held := status = IO.Ok
+END Listen;
+
+(* Get exactly these bytes. FALSE if the client went away. *)
+PROCEDURE Take(start, count: INTEGER): BOOLEAN;
+VAR n, status: INTEGER;
+BEGIN
+  status := IO.Ok;
+  IF held & (count > 0) THEN data[start] := early[0]; held := FALSE; INC(start); DEC(count) END;
+  WHILE (count > 0) & ((status = IO.Ok) OR (status = IO.WouldBlock)) DO
+    status := TCP.ReadSome(stream, data, start, count, n);
+    IF status = IO.Ok THEN INC(start, n); DEC(count, n) ELSIF status = IO.WouldBlock THEN Rest(1) END
+  END
+RETURN count = 0
+END Take;
+
+PROCEDURE Give(start, count: INTEGER);
+VAR n, status: INTEGER;
+BEGIN
+  status := IO.Ok;
+  WHILE (count > 0) & ((status = IO.Ok) OR (status = IO.WouldBlock)) DO
+    status := TCP.WriteSome(stream, answer, start, count, n);
+    IF status = IO.Ok THEN INC(start, n); DEC(count, n) ELSIF status = IO.WouldBlock THEN Rest(1) END
+  END
+END Give;
+
+PROCEDURE Sum(src: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR i, bit, sum: INTEGER; carry: BOOLEAN;
+BEGIN
+  sum := 65535;
+  FOR i := 0 TO 8 * count - 1 DO
+    bit := ASR(src[i DIV 8], i MOD 8) MOD 2; carry := ODD(sum + bit); sum := sum DIV 2; IF carry THEN sum := ORD(BITS(sum) / {0, 13, 15}) END
+  END
+RETURN sum
+END Sum;
+
+(* One request and its answer. FALSE if this connection is over. *)
+PROCEDURE Serve(): BOOLEAN;
+VAR go, tcp: BOOLEAN; u, a, function, start, count, n, i, sum: INTEGER;
+BEGIN
+  tcp := form = M.TCPForm; u := 6 * ORD(tcp); n := 6;                  (* u: where the unit is; n: bytes from there *)
+  go := Take(0, u + 6);
+  IF go THEN
+    function := data[u + 1]; start := data[u + 2] * 256 + data[u + 3]; count := data[u + 4] * 256 + data[u + 5];
+    IF function >= 15 THEN go := Take(u + 6, 1); IF go THEN n := 7 + data[u + 6]; go := Take(u + 7, n - 7) END END
+  END;
+  IF go & tcp THEN
+    ASSERT((data[2] = 0) & (data[3] = 0) & (data[4] * 256 + data[5] = n));
+    ASSERT(data[0] * 256 + data[1] # last); last := data[0] * 256 + data[1]   (* a number of its own *)
+  END;
+  IF go & ~tcp THEN go := Take(n, 2); IF go THEN ASSERT(Sum(data, n) = data[n] + 256 * data[n + 1]) END END;
+  IF go THEN
+    ASSERT(data[u] = 17 + 238 * ORD(tcp)); INC(requests); IF function >= 5 THEN INC(writes) END;
+    registers[Links] := links; registers[Writes] := writes; registers[Requests] := requests;
+    FOR i := 0 TO u + 5 DO answer[i] := data[i] END; a := 6;
+    (* Refuses says 2, the register after it 1, the next one 2, and so on. *)
+    IF (start >= Refuses) & (start <= Refuses + 11) THEN
+      answer[u + 1] := function + 128; answer[u + 2] := start - Refuses; IF start = Refuses THEN answer[u + 2] := 2 END; a := 3
+    ELSIF function <= 2 THEN
+      a := 3 + (count + 7) DIV 8; answer[u + 2] := a - 3; FOR i := 0 TO a - 4 DO answer[u + 3 + i] := 0 END;
+      FOR i := 0 TO count - 1 DO
+        IF coils[start + i] # (function = 2) THEN answer[u + 3 + i DIV 8] := answer[u + 3 + i DIV 8] + LSL(1, i MOD 8) END      (* inputs: the opposite *)
+      END
+    ELSIF function <= 4 THEN
+      a := 3 + 2 * count; answer[u + 2] := 2 * count;
+      FOR i := 0 TO count - 1 DO
+        n := registers[start + i]; IF function = 4 THEN n := 65535 - n END; answer[u + 3 + 2 * i] := n DIV 256; answer[u + 4 + 2 * i] := n MOD 256
+      END
+    ELSIF function = 5 THEN ASSERT((count = 0) OR (count = 65280)); coils[start] := count # 0
+    ELSIF function = 6 THEN registers[start] := count
+    ELSIF function = 15 THEN FOR i := 0 TO count - 1 DO coils[start + i] := ODD(ASR(data[u + 7 + i DIV 8], i MOD 8)) END
+    ELSE ASSERT(function = 16); FOR i := 0 TO count - 1 DO registers[start + i] := data[u + 7 + 2 * i] * 256 + data[u + 8 + 2 * i] END END;
+    IF start = Fewer THEN DEC(a, 2); answer[u + 2] := a - 3 ELSIF start = More THEN INC(a, 2); answer[u + 2] := a - 3 END;
+    IF tcp THEN answer[4] := a DIV 256; answer[5] := a MOD 256 END;
+    (* Another unit; over TCP, where this device is asked by its address, another function. *)
+    IF (start = Other) OR (start = Split) THEN IF tcp THEN answer[u + 1] := 7 ELSE answer[u] := 18 END END;
+    n := u + a; IF ~tcp THEN sum := Sum(answer, n); answer[n] := sum MOD 256; answer[n + 1] := sum DIV 256; INC(n, 2) END;
+    IF start = Slow THEN FOR i := 0 TO n - 1 DO Give(i, 1); Rest(3) END
+    ELSIF start = Half THEN Give(0, n DIV 2); go := FALSE
+    ELSIF start = Hangs THEN go := FALSE
+    ELSIF start = Stuck THEN Give(0, n - 1); Listen
+    ELSIF start = Late THEN Listen; Give(0, n)                  (* only when the client has given up *)
+    ELSIF start = Split THEN i := 3 + 5 * ORD(tcp); Give(0, i); Listen; Give(i, n - i)     (* wrong at once, the rest later *)
+    ELSIF start = Twice THEN FOR i := 0 TO n - 1 DO answer[n + i] := answer[i] END; Give(0, 2 * n)
+    ELSIF start = Junk THEN FOR i := 0 TO 299 DO answer[i] := 255 END; Give(0, 300); Listen
+    ELSIF start = Drips THEN FOR i := 0 TO n - 1 DO Give(i, 1); Rest(50) END
+    ELSIF start # Silent THEN Give(0, n); go := start # Leaves END
+  END
+RETURN go & (start # Ends)
+END Serve;
+
+PROCEDURE Device(port: INTEGER);
+VAR listener: TCP.Listener; here: IP.Endpoint; status, until: INTEGER;
+BEGIN
+  ASSERT(E.Create(events) = 0); ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), here));
+  ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); until := Host.Monotonic() + 100 * 1000000000;
+  WHILE (registers[Ends] = 0) & (Host.Monotonic() < until) DO
+    status := TCP.Accept(listener, stream);
+    IF status = IO.Ok THEN INC(links); last := -1; held := FALSE; WHILE Serve() DO END; ASSERT(TCP.Close(stream) = IO.Ok) ELSE Rest(1) END
+  END;
+  ASSERT(registers[Ends] = 1); ASSERT(TCP.CloseListener(listener) = IO.Ok); ASSERT(E.Close(events) = 0)
+END Device;
+
+(* Connect. With little time it may take more than one try on a busy computer. *)
+PROCEDURE Link(VAR c: M.Connection; millis: INTEGER);
+VAR o: M.Options; i, status: INTEGER;
+BEGIN
+  M.Defaults(o); o.timeoutMillis := millis; o.form := form; IF form = M.RTUForm THEN o.unit := 17; o.quietMillis := 50 END; i := 0;
+  REPEAT INC(i); status := M.OpenWith(c, address, o) UNTIL (status # M.NoConnection) OR (i = 30);
+  ASSERT(status = M.Ok)
+END Link;
+
+PROCEDURE Read(register: INTEGER): INTEGER;
+VAR one: ARRAY 1 OF INTEGER;
+BEGIN ASSERT(M.ReadHoldingRegisters(c, register, one) = M.Ok)
+RETURN one[0]
+END Read;
+
+(* What is written is what is read, in every kind and up to the most values. *)
+PROCEDURE Values;
+VAR some, back: ARRAY 123 OF INTEGER; most: ARRAY 125 OF INTEGER; bits: ARRAY 1968 OF BOOLEAN; all: ARRAY 2000 OF BOOLEAN; i, h, l: INTEGER;
+    two: ARRAY 2 OF INTEGER;
+BEGIN
+  FOR i := 0 TO 122 DO some[i] := (i * 7919 + 40000) MOD 65536 END;
+  ASSERT(M.WriteRegisters(c, 300, some) = M.Ok); ASSERT(M.ReadHoldingRegisters(c, 300, back) = M.Ok);
+  FOR i := 0 TO 122 DO ASSERT(back[i] = some[i]) END;   (* registers *)
+  ASSERT(M.ReadInputRegisters(c, 299, most) = M.Ok); ASSERT((most[0] = 65535) & (most[1] = 65535 - some[0]) & (most[124] = 65535));
+  ASSERT(M.WriteRegister(c, 301, 65535) = M.Ok); ASSERT((Read(301) = 65535) & (Read(300) = some[0]) & (Read(302) = some[2]));
+  FOR i := 0 TO 1967 DO bits[i] := (i MOD 3 = 0) OR (i MOD 7 = 2) END;
+  ASSERT(M.WriteCoils(c, 5, bits) = M.Ok); ASSERT(M.ReadCoils(c, 0, all) = M.Ok);
+  FOR i := 0 TO 1999 DO ASSERT(all[i] = (i >= 5) & (i < 1973) & (((i - 5) MOD 3 = 0) OR ((i - 5) MOD 7 = 2))) END;   (* coils *)
+  ASSERT(M.WriteCoil(c, 6, TRUE) = M.Ok); ASSERT(M.WriteCoil(c, 5, FALSE) = M.Ok); ASSERT(M.ReadDiscreteInputs(c, 0, all) = M.Ok);
+  ASSERT(all[4] & all[5] & ~all[6] & ~all[7]);
+  ASSERT(V.FromReal32(230.5, h, l)); two[0] := h; two[1] := l; ASSERT(M.WriteRegisters(c, 10, two) = M.Ok);
+  ASSERT(Text.FromReal(V.Real32(Read(10), Read(11))) = "230.5")
+END Values;
+
+(* What cannot be asked is not sent. *)
+PROCEDURE Nothing;
+VAR big: ARRAY 126 OF INTEGER; long: ARRAY 2001 OF BOOLEAN; before: INTEGER; two: ARRAY 2 OF INTEGER; bits: ARRAY 2 OF BOOLEAN;
+BEGIN
+  before := Read(Requests);
+  ASSERT(M.ReadHoldingRegisters(c, 0, big) = M.InvalidRange); ASSERT(M.ReadInputRegisters(c, 0, big) = M.InvalidRange); ASSERT(M.WriteRegisters(c, 0, big) = M.InvalidRange);
+  ASSERT(M.ReadCoils(c, 0, long) = M.InvalidRange); ASSERT(M.ReadDiscreteInputs(c, 0, long) = M.InvalidRange); ASSERT(M.WriteCoils(c, 0, long) = M.InvalidRange);
+  ASSERT(M.WriteRegister(c, 0, 65536) = M.InvalidRange); ASSERT(M.WriteRegister(c, 65536, 0) = M.InvalidRange);
+  ASSERT(M.WriteCoil(c, -1, TRUE) = M.InvalidRange);
+  two[0] := 1; two[1] := 2;   (* these two would be taken, but the second register does not exist *)
+  ASSERT(M.WriteRegisters(c, 65535, two) = M.InvalidRange); ASSERT(M.ReadHoldingRegisters(c, 65535, two) = M.InvalidRange);
+  ASSERT(M.ReadInputRegisters(c, 65535, two) = M.InvalidRange); ASSERT((two[0] = 1) & (two[1] = 2));
+  ASSERT(M.ReadCoils(c, 65535, bits) = M.InvalidRange); ASSERT(M.ReadDiscreteInputs(c, 65535, bits) = M.InvalidRange); ASSERT(M.WriteCoils(c, 65535, bits) = M.InvalidRange);
+  two[1] := 65536; ASSERT(M.WriteRegisters(c, 0, two) = M.InvalidRange); two[1] := -1; ASSERT(M.WriteRegisters(c, 0, two) = M.InvalidRange);
+  ASSERT(M.WriteRegister(c, 0, -1) = M.InvalidRange);
+  ASSERT(Read(Requests) = before + 1)   (* nothing was sent *)
+END Nothing;
+
+(* A write that ends like this. It arrived once, and the next call works. *)
+PROCEDURE Trouble(register, millis, expected: INTEGER);
+VAR links, seen, started, status: INTEGER;
+BEGIN
+  seen := Read(Writes); links := Read(Links); M.Close(c); Link(c, millis); started := Host.Monotonic();
+  status := M.WriteRegister(c, register, 7); ASSERT(status = expected);   (* the status *)
+  IF expected = M.Timeout THEN ASSERT(Host.Monotonic() - started >= millis * 1000000) END;
+  ASSERT(M.MayHaveWritten(c) = (expected # M.Ok));   (* perhaps *)
+  M.Close(c); ASSERT(M.MayHaveWritten(c) = (expected # M.Ok)); ASSERT(M.Open(c, "") = M.InvalidAddress); ASSERT(~M.MayHaveWritten(c));
+  Link(c, Enough); ASSERT(Read(Writes) = seen + 1);   (* once *)
+  ASSERT(~M.MayHaveWritten(c)); ASSERT(Read(Links) = links + 2)
+END Trouble;
+
+(* An answer that must not be taken. *)
+PROCEDURE NoAnswer(register: INTEGER);
+VAR three: ARRAY 3 OF INTEGER;
+BEGIN
+  three[0] := -5; ASSERT(M.ReadHoldingRegisters(c, register, three) = M.BadAnswer);   (* not taken *)
+  ASSERT(three[0] = -5); ASSERT(~M.MayHaveWritten(c))   (* it only read *)
+END NoAnswer;
+
+PROCEDURE Troubles;
+VAR one: ARRAY 1 OF INTEGER; most: ARRAY 125 OF INTEGER; links, i, status: INTEGER; second: M.Connection;
+BEGIN
+  Trouble(Silent, Brief, M.Timeout); Trouble(Stuck, Brief, M.Timeout); Trouble(Hangs, Enough, M.Lost); Trouble(Half, Enough, M.Lost);
+  Trouble(Slow, Enough, M.Ok); Trouble(Other, Enough, M.BadAnswer); Trouble(Junk, Enough, M.BadAnswer);
+  (* Without Close in between: the next call connects by itself. *)
+  links := Read(Links); one[0] := -5; ASSERT(M.ReadHoldingRegisters(c, Hangs, one) = M.Lost); ASSERT(one[0] = -5); ASSERT(Read(Links) = links + 1);
+  NoAnswer(Other); ASSERT(Read(Links) = links + 2);   (* connected again *)
+  NoAnswer(Fewer); NoAnswer(More); NoAnswer(Junk);
+  (* What is still to come of a wrong answer does not meet the next request. *)
+  NoAnswer(Split); one[0] := -5; status := M.ReadHoldingRegisters(c, 20, one); ASSERT((status = M.Ok) & (one[0] = 0));   (* not the rest *)
+  (* The device closes a quiet connection. The next call does not notice. That the device answers another connection shows that it has closed. *)
+  FOR i := 1 TO 5 DO
+    ASSERT(M.ReadHoldingRegisters(c, Leaves, one) = M.Ok); Link(second, Enough); ASSERT(M.ReadHoldingRegisters(second, 20, one) = M.Ok); M.Close(second);
+    ASSERT(M.WriteRegister(c, 20, i) = M.Ok); ASSERT(Read(20) = i)   (* a new connection *)
+  END;
+  (* A second copy of an answer is not taken for the next one. In the form RTU nothing in it would tell. *)
+  ASSERT(M.ReadHoldingRegisters(c, Twice, one) = M.Ok); ASSERT((M.ReadHoldingRegisters(c, 20, one) = M.Ok) & (one[0] = 5));   (* not the copy *)
+  (* Neither is an answer that comes after its time: the device gives it when it hears the next request, or that the connection is over. *)
+  M.Close(c); Link(c, Brief); ASSERT(M.ReadHoldingRegisters(c, Late, one) = M.Timeout); i := 0;
+  REPEAT INC(i); status := M.ReadHoldingRegisters(c, 20, one) UNTIL (status # M.Timeout) & (status # M.NoConnection) OR (i = 30);
+  ASSERT((status = M.Ok) & (one[0] = 5));   (* not the late one *)
+  (* A byte now and then does not make a call longer. All of them would take 12 seconds. *)
+  M.Close(c); Link(c, Brief); ASSERT(M.ReadHoldingRegisters(c, Drips, most) = M.Timeout);   (* in time *)
+  M.Close(c); Link(c, Enough)
+END Troubles;
+
+(* The device refuses, and the connection stays. *)
+PROCEDURE Refusals;
+VAR one: ARRAY 1 OF INTEGER; links, i: INTEGER;
+BEGIN
+  links := Read(Links); ASSERT(M.ExceptionCode(c) = 0); ASSERT(M.ReadHoldingRegisters(c, Refuses, one) = M.Refused); ASSERT(M.ExceptionCode(c) = 2);
+  ASSERT(M.DescribeException(2) = "the device has no such register or bit");
+  FOR i := 1 TO 11 DO
+    ASSERT(M.WriteRegister(c, Refuses + i, 1) = M.Refused); ASSERT(M.ExceptionCode(c) = i);
+    ASSERT(M.MayHaveWritten(c) = (i IN {4, 5, 7, 8, 9, 11}));   (* the reason decides *)
+    ASSERT(M.ReadHoldingRegisters(c, Refuses + i, one) = M.Refused); ASSERT(~M.MayHaveWritten(c))
+  END;
+  ASSERT(M.WriteRegister(c, 0, 65536) = M.InvalidRange); ASSERT(M.ExceptionCode(c) = 0);   (* of the last call *)
+  ASSERT(M.WriteRegister(c, Refuses + 4, 1) = M.Refused); ASSERT(M.MayHaveWritten(c)); ASSERT(M.WriteRegister(c, -1, 1) = M.InvalidRange);
+  ASSERT(~M.MayHaveWritten(c)); ASSERT(Read(Links) = links)
+END Refusals;
+
+PROCEDURE Session(kind: INTEGER);
+VAR listener: TCP.Listener; here: IP.Endpoint; port, status, until: INTEGER; name: STRING; args: ARRAY 2 OF STRING; child: Children.Child;
+    end: Children.Outcome; o: M.Options;
+BEGIN
+  form := kind; ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 1) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  address := "127.0.0.1:" + Text.FromInt(port); ASSERT(M.Open(c, address) = M.NoConnection);   (* nobody there *)
+  ASSERT(M.WriteRegister(c, 0, 0) = M.Closed);
+  ASSERT(Process.ProgramName(name) = Process.Ok); args[0] := Text.FromInt(port); args[1] := Text.FromInt(kind);
+  ASSERT(Children.Start(child, name, args, 2) = Children.Ok);
+  M.Defaults(o); o.timeoutMillis := Enough; o.form := kind; IF kind = M.RTUForm THEN o.unit := 17; o.quietMillis := 50 END;
+  until := Host.Monotonic() + 30 * 1000000000;
+  REPEAT Rest(200); status := M.OpenWith(c, address, o) UNTIL (status # M.NoConnection) OR (Host.Monotonic() > until);
+  ASSERT(status = M.Ok); ASSERT(M.OpenWith(c, address, o) = M.Busy);
+  Values; Nothing; Troubles; Refusals;
+  ASSERT(M.WriteRegister(c, Ends, 1) = M.Ok); M.Close(c); M.Close(c);
+  ASSERT(Children.Wait(child, Enough, end) = Children.Ok); ASSERT(Children.Succeeded(end))   (* the device saw only good requests *)
+END Session;
+
+(* What the program tells a person. *)
+PROCEDURE Reason(exception: INTEGER; expected: STRING);
+BEGIN ASSERT(M.DescribeException(exception) = expected)   (* the reason in words *)
+END Reason;
+
+PROCEDURE Status(status: INTEGER; expected: STRING);
+BEGIN ASSERT(M.Describe(status) = expected)   (* the status in words *)
+END Status;
+
+PROCEDURE Texts;
+BEGIN
+  Reason(0, "the device did not refuse"); Reason(1, "the device does not know this function"); Reason(2, "the device has no such register or bit");
+  Reason(3, "the device does not allow a number in the request, such as how many values"); Reason(4, "the device failed");
+  Reason(5, "the device has begun, but needs more time"); Reason(6, "the device is busy"); Reason(8, "the memory of the device is damaged");
+  Reason(10, "the converter has no way to the device"); Reason(11, "the device behind the converter does not answer");
+  Reason(7, "the device refused for reason 7"); Reason(77, "the device refused for reason 77");
+  Status(M.Ok, "no error"); Status(M.InvalidRange, "too many or no values, or a number outside 0 to 65535");
+  Status(M.InvalidAddress, "the address must be a number like 192.168.1.10 or 192.168.1.10:502");
+  Status(M.InvalidOption, "an option that cannot be, or that does not fit the form; in RTUForm quietMillis must be less than timeoutMillis, but more than the slowest answer takes"); Status(M.Closed, "the connection is not open");
+  Status(M.Busy, "the connection is open already"); Status(M.NoConnection, "no usable connection to the device"); Status(M.Timeout, "no complete answer in time");
+  Status(M.Lost, "the connection broke"); Status(M.BadAnswer, "the answer does not belong to the request"); Status(M.Refused, "the device refused");
+  Status(99, "an unknown status")
+END Texts;
+
+PROCEDURE Bad;
+VAR o: M.Options; one: ARRAY 1 OF INTEGER; none: ARRAY 1 OF BOOLEAN; there: IP.Endpoint;
+BEGIN
+  ASSERT(IP.ParseEndpoint("[2001:db8::1]:502", there)); ASSERT(IP.Port(there) = 502);   (* as in the README *)
+  ASSERT(M.Open(c, "plc.example") = M.InvalidAddress); ASSERT(M.Open(c, "") = M.InvalidAddress); ASSERT(M.Open(c, "127.0.0.1:70000") = M.InvalidAddress);
+  ASSERT(M.Open(c, "127.0.0.1:0") = M.InvalidAddress); ASSERT(M.Open(c, "127.0.0.1:") = M.InvalidAddress); ASSERT(M.Open(c, "[::1") = M.InvalidAddress);
+  M.Defaults(o); o.unit := 256; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption); o.unit := 0; o.form := M.RTUForm;
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption); o.unit := 1; o.timeoutMillis := 0; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption);
+  o.timeoutMillis := 2147483648; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption); o.timeoutMillis := 1; o.form := 0;
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption);
+  ASSERT(M.ReadHoldingRegisters(c, 0, one) = M.Closed); ASSERT(M.ReadCoils(c, 0, none) = M.Closed); ASSERT(M.WriteCoils(c, 0, none) = M.Closed);
+  ASSERT(M.WriteRegisters(c, 0, one) = M.Closed); M.Close(c);
+  Texts
+END Bad;
+
+PROCEDURE main(): INTEGER;
+VAR port, kind: STRING; number, wrong: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() >= 2 THEN
+    ASSERT(Process.Argument(Process.ArgumentCount() - 2, port) = Process.Ok); ASSERT(Process.Argument(Process.ArgumentCount() - 1, kind) = Process.Ok);
+    ASSERT(Text.ParseInt(kind, form, wrong) = 0); ASSERT(Text.ParseInt(port, number, wrong) = 0); Device(number)
+  ELSE
+    ASSERT(E.Create(events) = 0); Bad; Session(M.TCPForm); Session(M.RTUForm); ASSERT(E.Close(events) = 0)
+  END
+RETURN 0
+END main;
+END Main.

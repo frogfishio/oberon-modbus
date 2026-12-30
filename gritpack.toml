@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/modbus"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Read and write registers and bits of controllers, meters and inverters that speak Modbus over TCP. Never repeats a write by itself."
+keywords = ["oberon", "oberon-07z", "modbus", "modbus-tcp", "rtu", "plc", "automation"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

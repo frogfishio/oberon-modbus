@@ -1,0 +1,254 @@
+(* The client against a stand-in for Net.TCP, which says word for word what comes in and when. There are no sockets here. *)
+MODULE Main;
+IMPORT M := Modbus, TCP := Net.TCP, Host;
+
+CONST Enough = 30000; Moment = 20;
+
+VAR c: M.Connection; o: M.Options; w: TCP.World;
+
+(* The checksum of the first `count` bytes behind them, the bits taken one by one. *)
+PROCEDURE Seal(VAR data: ARRAY OF BYTE; VAR count: INTEGER);
+VAR i, sum: INTEGER; carry: BOOLEAN;
+BEGIN
+  sum := 65535;
+  FOR i := 0 TO 8 * count - 1 DO
+    carry := ODD(sum + ASR(data[i DIV 8], i MOD 8)); sum := sum DIV 2; IF carry THEN sum := ORD(BITS(sum) / {0, 13, 15}) END
+  END;
+  data[count] := sum MOD 256; data[count + 1] := sum DIV 256; INC(count, 2)
+END Seal;
+
+(* The answer of device 1 on a serial line: one register. *)
+PROCEDURE One(VAR dst: ARRAY OF BYTE; VAR count: INTEGER; value: INTEGER);
+BEGIN dst[0] := 1; dst[1] := 3; dst[2] := 2; dst[3] := value DIV 256; dst[4] := value MOD 256; count := 5; Seal(dst, count)
+END One;
+
+PROCEDURE Open(form, unit, quiet: INTEGER; echoes: BOOLEAN);
+BEGIN
+  M.Close(c); M.Defaults(o); o.timeoutMillis := Enough; o.form := form; o.unit := unit; o.quietMillis := quiet; o.echoes := echoes;
+  w.answerCount := 0; ASSERT(M.OpenWith(c, "127.0.0.1:1502", o) = M.Ok)
+END Open;
+
+(* The port, the numbers of the requests, and the defaults. *)
+PROCEDURE Beginning;
+VAR one: ARRAY 1 OF INTEGER; i, k: INTEGER;
+BEGIN
+  M.Defaults(o); ASSERT((o.timeoutMillis = 3000) & (o.quietMillis = 1500) & (o.unit = 255) & (o.form = M.TCPForm) & ~o.echoes);   (* the defaults *)
+  ASSERT(M.Open(c, "192.0.2.7") = M.Ok); ASSERT(w.port = 502);   (* the port of Modbus *)
+  M.Close(c); ASSERT(M.Open(c, "192.0.2.7:1502") = M.Ok); ASSERT(w.port = 1502);
+  M.Close(c); ASSERT(M.Open(c, "2001:db8::7") = M.Ok); ASSERT(w.port = 502); M.Close(c); ASSERT(M.Open(c, "[2001:db8::7]:503") = M.Ok); ASSERT(w.port = 503);
+  FOR i := 0 TO 2 DO
+    FOR k := 0 TO 10 DO w.answer[k] := 0 END; w.answer[0] := (65535 + i) MOD 65536 DIV 256; w.answer[1] := (65535 + i) MOD 256;
+    w.answer[5] := 5; w.answer[6] := 255; w.answer[7] := 3; w.answer[8] := 2; w.answer[10] := 40 + i; w.answerCount := 11;
+    ASSERT(M.ReadHoldingRegisters(c, 7, one) = M.Ok); ASSERT(one[0] = 40 + i)   (* the number of the request *)
+  END;
+  ASSERT((w.sent[0] = 0) & (w.sent[1] = 1) & (w.sent[6] = 255) & (w.links = 4)); M.Close(c)
+END Beginning;
+
+(* A device that does not take the connection, and one that does not answer. *)
+PROCEDURE Hanging;
+VAR started: INTEGER;
+BEGIN
+  M.Defaults(o); o.timeoutMillis := 500; w.hangs := TRUE; started := Host.Monotonic();
+  ASSERT(M.OpenWith(c, "127.0.0.1:1502", o) = M.NoConnection); ASSERT(Host.Monotonic() - started >= 500000000);   (* nobody takes it *)
+  ASSERT(M.WriteRegister(c, 1, 1) = M.Closed); w.hangs := FALSE
+END Hanging;
+
+(* What a converter still has from before is thrown away, piece by piece, before the next request goes out. *)
+PROCEDURE LateAnswers;
+VAR one: ARRAY 1 OF INTEGER; requests, i: INTEGER;
+BEGIN
+  One(w.early, w.earlyCount, 111); Open(M.RTUForm, 1, Moment, FALSE);
+  One(w.answer, w.answerCount, 222);
+  ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(~w.unread & (one[0] = 222));   (* not what was there before *)
+  FOR i := 1 TO 3 DO
+    (* The other side hangs up during a call. Its answer comes when the next connection is there. *)
+    w.answerCount := 0; w.ends := TRUE; one[0] := -5; ASSERT(M.ReadHoldingRegisters(c, 10, one) = M.Lost); ASSERT(one[0] = -5); w.ends := FALSE;
+    One(w.early, w.earlyCount, 111); One(w.answer, w.answerCount, 222 + i);
+    ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(~w.unread & (one[0] = 222 + i))   (* not the answer to the call before *)
+  END;
+  (* A second copy that comes while nobody asks. *)
+  One(w.answer, w.answerCount, 7); FOR i := 0 TO 6 DO w.answer[7 + i] := w.answer[i] END; w.answerCount := 14;
+  ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); One(w.answer, w.answerCount, 8);
+  ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 8);
+  (* A line that never becomes silent: nothing is sent, and that is certain. *)
+  M.Close(c); Open(M.RTUForm, 1, Moment, FALSE); M.Close(c); o.timeoutMillis := 200; o.quietMillis := 100; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok);
+  w.endless := TRUE; requests := w.requests; ASSERT(M.WriteRegister(c, 5, 7) = M.NoConnection);   (* never silent *)
+  ASSERT((w.requests = requests) & ~M.MayHaveWritten(c)); w.endless := FALSE; M.Close(c)
+END LateAnswers;
+
+(* The other side hangs up during a call, so the next one has to connect again and to wait for silence. *)
+PROCEDURE Break;
+VAR one: ARRAY 1 OF INTEGER;
+BEGIN
+  w.delay := 0; w.answerCount := 0; w.ends := TRUE; ASSERT(M.ReadHoldingRegisters(c, 10, one) = M.Lost); w.ends := FALSE
+END Break;
+
+(* Waiting for silence takes no time from the answer: a device that needs 1.5 of the 2 seconds is there again after one failed call, although the
+   line has to be silent for 1 second before. *)
+PROCEDURE SlowDevice;
+VAR one: ARRAY 1 OF INTEGER; started, took, requests, i: INTEGER;
+BEGIN
+  M.Close(c); M.Defaults(o); o.form := M.RTUForm; o.unit := 1; o.timeoutMillis := 2000; o.quietMillis := 1000; w.answerCount := 0;
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok);
+  Break; w.delay := 100; One(w.answer, w.answerCount, 221); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 221);   (* there is time after the silence *)
+  Break; w.delay := 1500; One(w.answer, w.answerCount, 222);
+  FOR i := 1 TO 2 DO one[0] := 0; ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 222) END;   (* the slow device again *)
+  Break; w.delay := 1500; w.answer[0] := 1; w.answer[1] := 6; w.answer[2] := 0; w.answer[3] := 5; w.answer[4] := 0; w.answer[5] := 7; w.answerCount := 6;
+  Seal(w.answer, w.answerCount); requests := w.requests;
+  ASSERT(M.WriteRegister(c, 5, 7) = M.Ok); ASSERT((w.requests = requests + 1) & ~M.MayHaveWritten(c));   (* the slow device writes again *)
+  (* No answer at all: the silence and then the whole time, but not more than twice the time. *)
+  Break; started := Host.Monotonic(); ASSERT(M.WriteRegister(c, 5, 7) = M.Timeout); took := Host.Monotonic() - started;
+  ASSERT(M.MayHaveWritten(c) & (took >= 3000000000)); ASSERT(took < 4000000000);   (* at most twice *)
+  (* A line that is never silent after a failed call: at most the time once, and nothing is sent. Then the slow device is there again. *)
+  w.endless := TRUE; requests := w.requests; started := Host.Monotonic(); ASSERT(M.WriteRegister(c, 5, 7) = M.NoConnection);
+  took := Host.Monotonic() - started; ASSERT((w.requests = requests) & ~M.MayHaveWritten(c)); ASSERT(took <= 2000000000);   (* at most once *)
+  w.endless := FALSE; w.delay := 1500; One(w.answer, w.answerCount, 223); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 223);
+  w.delay := 0; M.Close(c)
+END SlowDevice;
+
+(* A line that sends back what it gets. *)
+PROCEDURE Echoes;
+VAR one: ARRAY 1 OF INTEGER; two: ARRAY 2 OF INTEGER; on: ARRAY 1 OF BOOLEAN;
+BEGIN
+  w.echo := TRUE; Open(M.RTUForm, 1, 0, FALSE);
+  ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.BadAnswer); ASSERT(M.ReadCoils(c, 20, on) = M.BadAnswer); ASSERT(M.WriteRegisters(c, 20, two) = M.BadAnswer);
+  ASSERT(M.WriteRegister(c, 5, 7) = M.Ok);   (* as the README says: without the option nothing tells *)
+  Open(M.RTUForm, 1, 0, TRUE); One(w.answer, w.answerCount, 222); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 222);   (* behind the echo *)
+  w.answer[0] := 1; w.answer[1] := 6; w.answer[2] := 0; w.answer[3] := 5; w.answer[4] := 0; w.answer[5] := 7; w.answerCount := 6;
+  Seal(w.answer, w.answerCount); ASSERT(M.WriteRegister(c, 5, 7) = M.Ok);
+  (* Only the echo, and then the other side hangs up: no device has answered. *)
+  w.answerCount := 0; w.ends := TRUE; ASSERT(M.WriteRegister(c, 5, 7) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* an echo is no answer *)
+  w.ends := FALSE;
+  (* A line that does not echo after all. *)
+  w.echo := FALSE; w.answer[5] := 9; w.answerCount := 6; Seal(w.answer, w.answerCount);
+  ASSERT(M.WriteRegister(c, 5, 7) = M.BadAnswer); ASSERT(M.MayHaveWritten(c)); M.Close(c)   (* no echo *)
+END Echoes;
+
+(* Every call that writes or reads, when the connection breaks. *)
+PROCEDURE Failures;
+VAR two: ARRAY 2 OF INTEGER; bits: ARRAY 9 OF BOOLEAN; i, requests: INTEGER;
+BEGIN
+  Open(M.TCPForm, 255, 0, FALSE); w.ends := TRUE; two[0] := 1; two[1] := 2; FOR i := 0 TO 8 DO bits[i] := ODD(i) END; requests := w.requests;
+  ASSERT(M.WriteRegister(c, 1, 1) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* one register *)
+  ASSERT(M.WriteRegisters(c, 1, two) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* registers *)
+  ASSERT(M.WriteCoil(c, 1, TRUE) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* one coil *)
+  ASSERT(M.WriteCoils(c, 1, bits) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* coils *)
+  ASSERT(M.ReadCoils(c, 1, bits) = M.Lost); ASSERT(~M.MayHaveWritten(c)); ASSERT(M.ReadDiscreteInputs(c, 1, bits) = M.Lost); ASSERT(~M.MayHaveWritten(c));
+  FOR i := 0 TO 8 DO ASSERT(bits[i] = ODD(i)) END;   (* the bits are as they were *)
+  ASSERT(M.ReadHoldingRegisters(c, 1, two) = M.Lost); ASSERT(M.ReadInputRegisters(c, 1, two) = M.Lost); ASSERT((two[0] = 1) & (two[1] = 2));
+  ASSERT(w.requests = requests + 8); w.ends := FALSE   (* each was sent once *)
+END Failures;
+
+PROCEDURE Units;
+VAR one: ARRAY 1 OF INTEGER; links: INTEGER;
+BEGIN
+  Open(M.RTUForm, 1, 0, FALSE); links := w.links; ASSERT(M.SetUnit(c, 0) = M.InvalidOption); ASSERT(M.SetUnit(c, 248) = M.InvalidOption);
+  One(w.answer, w.answerCount, 5); ASSERT(M.ReadHoldingRegisters(c, 1, one) = M.Ok); ASSERT(w.sent[0] = 1);
+  ASSERT(M.SetUnit(c, 247) = M.Ok); w.answer[0] := 247; w.answerCount := 5; Seal(w.answer, w.answerCount);
+  ASSERT(M.ReadHoldingRegisters(c, 1, one) = M.Ok); ASSERT((w.sent[0] = 247) & (w.links = links));   (* another unit, the same connection *)
+  (* What is known of the call before stays. *)
+  w.answer[1] := 134; w.answer[2] := 4; w.answerCount := 3; Seal(w.answer, w.answerCount); ASSERT(M.WriteRegister(c, 1, 1) = M.Refused);
+  ASSERT(M.SetUnit(c, 1) = M.Ok); ASSERT(M.MayHaveWritten(c) & (M.ExceptionCode(c) = 4));   (* of the call before *)
+  Open(M.TCPForm, 1, 0, FALSE); ASSERT(M.SetUnit(c, 0) = M.Ok); ASSERT(M.SetUnit(c, 255) = M.Ok); ASSERT(M.SetUnit(c, 256) = M.InvalidOption);
+  ASSERT(M.SetUnit(c, -1) = M.InvalidOption); M.Close(c); ASSERT(M.SetUnit(c, 1) = M.Closed)
+END Units;
+
+(* An answer in the form TCP behind what is there: the unit, and one register read, or the register 5 written with 7. *)
+PROCEDURE Frame(number, unit, function, value: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  k := w.answerCount; w.answer[k] := number DIV 256 MOD 256; w.answer[k + 1] := number MOD 256; w.answer[k + 2] := 0; w.answer[k + 3] := 0; w.answer[k + 4] := 0;
+  w.answer[k + 6] := unit; w.answer[k + 7] := function;
+  IF function = 3 THEN w.answer[k + 5] := 5; w.answer[k + 8] := 2; w.answer[k + 9] := value DIV 256; w.answer[k + 10] := value MOD 256; w.answerCount := k + 11
+  ELSE w.answer[k + 5] := 6; w.answer[k + 8] := 0; w.answer[k + 9] := 5; w.answer[k + 10] := 0; w.answer[k + 11] := 7; w.answerCount := k + 12 END
+END Frame;
+
+(* The number that the next request will have. *)
+PROCEDURE Coming(): INTEGER;
+RETURN (256 * w.sent[0] + w.sent[1] + 1) MOD 65536
+END Coming;
+
+(* In the form TCP the number tells whose answer it is. One to another request is thrown away, and the call goes on waiting. *)
+PROCEDURE OtherAnswers;
+VAR one: ARRAY 1 OF INTEGER; started, took, requests, i: INTEGER;
+BEGIN
+  Open(M.TCPForm, 17, 0, FALSE); w.ends := TRUE; ASSERT(M.ReadHoldingRegisters(c, 10, one) = M.Lost); w.ends := FALSE;   (* now the numbers are known *)
+  FOR i := 1 TO 3 DO
+    w.answerCount := 0; Frame(Coming() - 1, 17, 3, 111); Frame(Coming() + 1, 18, 6, 0); Frame(Coming(), 17, 3, 220 + i);
+    ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 220 + i)   (* the right one is behind them *)
+  END;
+  requests := w.requests; w.answerCount := 0; Frame(Coming() - 1, 17, 3, 111); Frame(Coming(), 17, 6, 0);
+  ASSERT(M.WriteRegister(c, 5, 7) = M.Ok); ASSERT((w.requests = requests + 1) & ~M.MayHaveWritten(c));
+  (* Nothing but such answers, and that without end. *)
+  M.Close(c); o.timeoutMillis := 200; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok);
+  w.answerCount := 0; Frame(Coming() - 1, 17, 3, 111); w.repeats := TRUE; started := Host.Monotonic();
+  ASSERT(M.WriteRegister(c, 5, 7) = M.Timeout); took := Host.Monotonic() - started; w.repeats := FALSE;
+  ASSERT(M.MayHaveWritten(c) & (took >= 200000000)); ASSERT(took < 3000000000); M.Close(c)   (* in its time *)
+END OtherAnswers;
+
+(* The unit in the answer: behind a gateway it must be the one that was asked. The device at the address itself may answer with any. *)
+PROCEDURE UnitsBack;
+VAR one: ARRAY 1 OF INTEGER; i: INTEGER;
+BEGIN
+  Open(M.TCPForm, 17, 0, FALSE);
+  FOR i := 0 TO 2 DO
+    ASSERT(M.SetUnit(c, 255 * (i MOD 2)) = M.Ok); w.answerCount := 0; Frame(Coming(), 17 * i, 3, 330 + i);
+    ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = 330 + i)   (* the device at the address *)
+  END;
+  FOR i := 0 TO 255 DO
+    IF i # 17 THEN
+      ASSERT(M.SetUnit(c, 17) = M.Ok); w.answerCount := 0; Frame(Coming(), i, 3, 1); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.BadAnswer)   (* behind a gateway *)
+    END
+  END;
+  M.Close(c)
+END UnitsBack;
+
+(* The system refuses to watch the connection. That is not a device that does not answer: the connection is over at once, and the next call makes a new one. *)
+PROCEDURE Unwatched;
+VAR one: ARRAY 1 OF INTEGER; started, links, requests, changes, i: INTEGER;
+BEGIN
+  Open(M.TCPForm, 17, 0, FALSE); links := w.links; requests := w.requests; started := Host.Monotonic(); one[0] := -5;
+  w.refuses := TRUE; ASSERT(M.WriteRegister(c, 5, 7) = M.Lost); ASSERT(M.MayHaveWritten(c));   (* it cannot be watched *)
+  w.refuses := TRUE; ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Lost); ASSERT(~M.MayHaveWritten(c) & (one[0] = -5));
+  ASSERT((w.links = links + 1) & (w.requests = requests + 2) & ~w.refuses);   (* each was sent once *)
+  Frame(Coming(), 17, 3, 440); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT((one[0] = 440) & (w.links = links + 2));
+  ASSERT(Host.Monotonic() - started < Enough * 1000000);   (* nobody waited for the time to end *)
+  (* While a new connection listens for silence: nothing is sent, and that is certain. *)
+  M.Close(c); o.form := M.RTUForm; o.quietMillis := Moment; requests := w.requests; w.answerCount := 0;
+  w.refuses := TRUE; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.NoConnection);   (* not while it listens *)
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok); w.ends := TRUE; ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Lost); w.ends := FALSE;
+  w.refuses := TRUE; ASSERT(M.WriteRegister(c, 5, 7) = M.NoConnection); ASSERT(~M.MayHaveWritten(c) & (w.requests = requests + 1));
+  (* What the connection is watched for is changed once, not before every wait. *)
+  M.Close(c); o.form := M.TCPForm; o.timeoutMillis := 500; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok);
+  w.ends := TRUE; ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Lost); w.ends := FALSE; changes := w.changes; w.delay := 100;   (* now the numbers are known *)
+  FOR i := 1 TO 3 DO w.answerCount := 0; Frame(Coming(), 17, 3, i); ASSERT(M.ReadHoldingRegisters(c, 20, one) = M.Ok); ASSERT(one[0] = i) END;
+  ASSERT(w.changes = changes + 1); w.delay := 0; M.Close(c)   (* changed once *)
+END Unwatched;
+
+(* Options that cannot be, or do not fit together. *)
+PROCEDURE Wrong(timeout, quiet, form: INTEGER; echoes: BOOLEAN; expected: INTEGER);
+BEGIN
+  M.Close(c); M.Defaults(o); o.unit := 1; o.timeoutMillis := timeout; o.quietMillis := quiet; o.form := form; o.echoes := echoes;
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = expected)   (* the options *)
+END Wrong;
+
+(* Whoever sets only the time of a call, and not more than the silence takes, is told what to do. *)
+PROCEDURE ShortTime;
+BEGIN
+  M.Close(c); M.Defaults(o); o.form := M.RTUForm; o.unit := 1; o.timeoutMillis := 1500; w.answerCount := 0;
+  ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.InvalidOption);   (* no time is left for the silence *)
+  ASSERT(M.Describe(M.InvalidOption) = "an option that cannot be, or that does not fit the form; in RTUForm quietMillis must be less than timeoutMillis, but more than the slowest answer takes");   (* what to do *)
+  o.quietMillis := 1000; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok); M.Close(c);
+  M.Defaults(o); o.timeoutMillis := 1500; ASSERT(M.OpenWith(c, "127.0.0.1", o) = M.Ok); M.Close(c)   (* the form TCP does not care *)
+END ShortTime;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  w := TCP.w; Beginning; Hanging; LateAnswers; Echoes; Failures; Units; OtherAnswers; UnitsBack; Unwatched; ShortTime;
+  Wrong(200, 200, M.RTUForm, FALSE, M.InvalidOption); Wrong(200, 200, M.TCPForm, FALSE, M.Ok); Wrong(200, -1, M.TCPForm, FALSE, M.InvalidOption);
+  Wrong(200, -1, M.RTUForm, FALSE, M.InvalidOption); Wrong(200, 0, M.TCPForm, TRUE, M.InvalidOption); Wrong(Enough, 0, M.RTUForm, TRUE, M.Ok);
+  Wrong(200, 9223372036854775807, M.RTUForm, FALSE, M.InvalidOption); Wrong(200, 9223372036854775807, M.TCPForm, FALSE, M.Ok);
+  SlowDevice; TCP.Leave
+RETURN 0
+END main;
+END Main.

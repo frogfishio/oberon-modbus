@@ -1,0 +1,223 @@
+(*! Do you just want to read a register of a device on the network? Take the module Modbus. This one is for programs that bring their own
+    connection, such as a serial line, or that have no heap. *)
+(** The bytes of Modbus: make a request, and take the answer apart, in the form for TCP and in the form for serial lines (RTU). This module sends
+    and receives nothing, and needs no heap.
+
+    Fill a Request by name and Encode it. Send the bytes. Then collect the answer and call Decode as long as it says NeedMore: `wanted` tells how
+    many bytes to have in all. So there is no need to watch for pauses on the line. You need a time limit of your own: a device may stay silent, or
+    stop in the middle.
+
+    In the form RTU nothing in an answer tells which request it belongs to. So the line must be silent before you send: after BadAnswer, after your
+    time limit, and when your program begins, read and throw away what arrives until nothing has come for a while. An answer that comes even later
+    is taken for the next one, if both ask the same device for as many values of the same kind.
+
+    Some adapters hand back what you send. The good answer to WriteRegister and WriteCoil is the request itself, so Decode cannot tell such an echo
+    from an answer: it says Ok although no device has answered. On such a line, first read as many bytes as you have sent, and throw them away.
+
+    If a request that writes has no good answer, the device may have done it all the same. *)
+MODULE Modbus.Frames;
+IMPORT Bytes;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** The answer has not arrived completely. *)
+  NeedMore* = 1;
+  (** There is no such request: see Request. Or `values`, `dst` or `part` does not fit it. *)
+  BadRequest* = 2;
+  (** The bytes are no answer to this request: another unit, function or length, or a wrong checksum. *)
+  BadAnswer* = 3;
+  (** The device refuses; `exception` says why. *)
+  Exception* = 4;
+  (** Only in the form TCP: the bytes are a complete answer to another request, as their sequence says. By the rules of Modbus a client throws it away
+      and goes on waiting for its own. *)
+  OtherAnswer* = 5;
+
+  (** Form for a connection over TCP. *)
+  TCP* = 101;
+  (** Form for a serial line, with a checksum. Some converters between a network and a serial line want this form too. *)
+  RTU* = 102;
+
+  (** Function: read outputs of one bit, up to 2000. *)
+  ReadCoils* = 1;
+  (** Function: read inputs of one bit, up to 2000. *)
+  ReadDiscreteInputs* = 2;
+  (** Function: read registers that can be written, up to 125. *)
+  ReadHoldingRegisters* = 3;
+  (** Function: read registers that can only be read, up to 125. *)
+  ReadInputRegisters* = 4;
+  (** Function: write one output of one bit. *)
+  WriteCoil* = 5;
+  (** Function: write one register. *)
+  WriteRegister* = 6;
+  (** Function: write outputs of one bit, up to 1968. *)
+  WriteCoils* = 15;
+  (** Function: write registers, up to 123. *)
+  WriteRegisters* = 16;
+  (** The most bytes of a frame. An array of this size has room for every request and every answer. *)
+  MaxFrame* = 260;               (* LIMITS.md#fixed-by-the-standard *)
+  (** The most values of a request. *)
+  MaxValues* = 2000;             (* LIMITS.md#fixed-by-the-standard *)
+
+(** What to ask. Set the fields by name.
+
+    `form`: TCP or RTU. `sequence`: 0 to 65535, a number that comes back in the answer; take another one for each request. Only for TCP: an answer
+    in the form RTU does not tell which request it belongs to. `unit`: which device; 0 to 255 with TCP, 1 to 247 with RTU. The answer must have the
+    same, but for 0 and 255: these ask the device at the address itself, and its answer may have any. `function`: one of the
+    functions above. `start`: the first register or bit, 0 to 65535. `count`: how many, at least 1; the last one is at most 65535. *)
+TYPE Request* = RECORD form*, sequence*, unit*, function*, start*, count*: INTEGER END;
+
+(* The most values for a function, 0 if there is no such function. *)
+PROCEDURE Most(function: INTEGER): INTEGER;
+VAR most: INTEGER;
+BEGIN
+  IF (function = ReadCoils) OR (function = ReadDiscreteInputs) THEN most := MaxValues
+  ELSIF (function = ReadHoldingRegisters) OR (function = ReadInputRegisters) THEN most := 125   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF (function = WriteCoil) OR (function = WriteRegister) THEN most := 1
+  ELSIF function = WriteCoils THEN most := 1968                  (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF function = WriteRegisters THEN most := 123               (* LIMITS.md#fixed-by-the-standard *)
+  ELSE most := 0 END
+RETURN most
+END Most;
+
+(* Is there such a request?  LIMITS.md#fixed-by-the-standard *)
+PROCEDURE Valid(r: Request): BOOLEAN;
+RETURN ((r.form = TCP) & (r.unit >= 0) & (r.unit <= 255) & (r.sequence >= 0) & (r.sequence <= 65535)
+        OR (r.form = RTU) & (r.unit >= 1) & (r.unit <= 247))
+  & (r.count >= 1) & (r.count <= Most(r.function)) & (r.start >= 0) & (r.start <= 65536 - r.count)
+END Valid;
+
+PROCEDURE Bits(function: INTEGER): BOOLEAN;
+RETURN (function = ReadCoils) OR (function = ReadDiscreteInputs) OR (function = WriteCoil) OR (function = WriteCoils)
+END Bits;
+
+PROCEDURE Reads(function: INTEGER): BOOLEAN;
+RETURN function <= ReadInputRegisters
+END Reads;
+
+(* With these numbers one asks the device at the address itself, not one behind a gateway. The connection tells who answers, and by the rules of
+   Modbus the unit in the answer means nothing.  LIMITS.md#fixed-by-the-standard *)
+PROCEDURE Direct(r: Request): BOOLEAN;
+RETURN (r.form = TCP) & ((r.unit = 0) OR (r.unit = 255))
+END Direct;
+
+(* How many bytes the values of a request take. *)
+PROCEDURE Size(r: Request): INTEGER;
+VAR size: INTEGER;
+BEGIN IF Bits(r.function) THEN size := (r.count + 7) DIV 8 ELSE size := 2 * r.count END
+RETURN size
+END Size;
+
+PROCEDURE Put16(VAR dst: ARRAY OF BYTE; at, value: INTEGER);
+BEGIN dst[at] := value DIV 256; dst[at + 1] := value MOD 256
+END Put16;
+
+PROCEDURE Word(src: ARRAY OF BYTE; at: INTEGER): INTEGER;
+RETURN 256 * src[at] + src[at + 1]
+END Word;
+
+(* The checksum of serial lines: CRC-16 with the polynomial 8005H, bits reversed, from 0FFFFH on. *)
+PROCEDURE Checksum(src: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR i, k, sum: INTEGER;
+BEGIN
+  sum := 0FFFFH;
+  FOR i := start TO start + count - 1 DO
+    sum := ORD(BITS(sum) / BITS(src[i]));
+    FOR k := 1 TO 8 DO IF ODD(sum) THEN sum := ORD(BITS(sum DIV 2) / BITS(0A001H)) ELSE sum := sum DIV 2 END END   (* LIMITS.md#fixed-by-the-standard *)
+  END
+RETURN sum
+END Checksum;
+
+(* Does `values` hold what the request writes, or have room for what it reads? *)
+PROCEDURE Fits(r: Request; values: ARRAY OF INTEGER): BOOLEAN;
+VAR i, most: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := r.count <= LEN(values); most := 65535; IF Bits(r.function) THEN most := 1 END;   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok & ~Reads(r.function) THEN FOR i := 0 TO r.count - 1 DO IF (values[i] < 0) OR (values[i] > most) THEN ok := FALSE END END END
+RETURN ok
+END Fits;
+
+(* What goes over the line for one single value. *)
+PROCEDURE Single(r: Request; value: INTEGER): INTEGER;
+BEGIN IF r.function = WriteCoil THEN value := 0FF00H * value END
+RETURN value
+END Single;
+
+(** Make the bytes of a request in `dst`, from its first byte on; `length` says how many. For a function that writes, `values` holds the values in
+    its first `r.count` elements: 0 to 65535, or 0 and 1 for bits. Otherwise it is not looked at. Ok or BadRequest; then nothing is changed. *)
+PROCEDURE Encode*(r: Request; values: ARRAY OF INTEGER; VAR dst: ARRAY OF BYTE; VAR length: INTEGER): INTEGER;
+VAR status, at, i, n, sum: INTEGER;
+BEGIN
+  status := BadRequest;
+  IF Valid(r) THEN
+    status := Ok; n := 6;                                      (* unit, function, start, count or value *)
+    IF r.function >= WriteCoils THEN n := 7 + Size(r) END;
+    IF ~Reads(r.function) & ~Fits(r, values) OR (n + 2 + 4 * ORD(r.form = TCP) > LEN(dst)) THEN status := BadRequest END
+  END;
+  IF status = Ok THEN
+    at := 0; IF r.form = TCP THEN Put16(dst, 0, r.sequence); Put16(dst, 2, 0); Put16(dst, 4, n); at := 6 END;
+    dst[at] := r.unit; dst[at + 1] := r.function; Put16(dst, at + 2, r.start); Put16(dst, at + 4, r.count);
+    IF (r.function = WriteCoil) OR (r.function = WriteRegister) THEN Put16(dst, at + 4, Single(r, values[0]))
+    ELSIF r.function = WriteRegisters THEN
+      dst[at + 6] := Size(r); FOR i := 0 TO r.count - 1 DO Put16(dst, at + 7 + 2 * i, values[i]) END
+    ELSIF r.function = WriteCoils THEN
+      dst[at + 6] := Size(r); FOR i := 0 TO Size(r) - 1 DO dst[at + 7 + i] := 0 END;
+      FOR i := 0 TO r.count - 1 DO IF values[i] = 1 THEN dst[at + 7 + i DIV 8] := dst[at + 7 + i DIV 8] + LSL(1, i MOD 8) END END
+    END;
+    INC(at, n);
+    IF r.form = RTU THEN sum := Checksum(dst, 0, n); dst[n] := sum MOD 256; dst[n + 1] := sum DIV 256; INC(at, 2) END;
+    length := at                                               (* last: it may be a field of `r` *)
+  END
+RETURN status
+END Encode;
+
+(** Take the answer to the request `r` out of the bytes `part` of `src`, which begin with the first byte of the answer. For a function that writes,
+    `values` is what Encode got, to compare the answer with; it is not changed. For a function that reads, its first `r.count` elements get what
+    was read, when the result is Ok.
+
+    NeedMore: collect until there are `wanted` bytes in all, not more, and call it again. Exception: the device refuses, and `exception` is its
+    reason, 1 to 255. BadAnswer: these bytes will never become the answer. OtherAnswer: throw all of them away and collect from the beginning.
+    BadRequest: see there. Each result is set only with its own status. *)
+PROCEDURE Decode*(r: Request; VAR values: ARRAY OF INTEGER; src: ARRAY OF BYTE; part: Bytes.Range; VAR wanted, exception: INTEGER): INTEGER;
+VAR status, at, i, n, have, total, second: INTEGER;
+BEGIN
+  have := part.count; at := part.start; status := Ok; n := 0;
+  (* So much is needed to see how long the answer has to be: the head, or unit, function and one more. No answer is shorter. *)
+  total := 3; IF r.form = TCP THEN total := 8 END;   (* LIMITS.md#fixed-by-the-standard *)
+  IF ~Valid(r) OR ~Bytes.ValidRange(LEN(src), at, have) OR ~Fits(r, values) THEN status := BadRequest
+  ELSIF have < total THEN status := NeedMore
+  ELSIF (r.form = TCP) & (Word(src, at) # r.sequence) THEN
+    n := Word(src, at + 4); total := n + 6;                    (* what follows the length, and what is before that *)
+    IF (n < 3) OR (total > MaxFrame) OR (have > total) THEN status := BadAnswer   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF have < total THEN status := NeedMore ELSE status := OtherAnswer END
+  ELSE
+    IF r.form = TCP THEN
+      IF Word(src, at + 2) # 0 THEN status := BadAnswer END;
+      INC(at, 6); DEC(have, 6)
+    END;
+    IF (src[at] # r.unit) & ~Direct(r) OR (src[at + 1] MOD 128 # r.function) THEN status := BadAnswer END;
+    (* From the unit to the last byte before a checksum. *)
+    IF src[at + 1] >= 128 THEN n := 3 ELSIF Reads(r.function) THEN n := 3 + Size(r) ELSE n := 6 END;
+    total := n; IF r.form = RTU THEN INC(total, 2) END;
+    IF (r.form = TCP) & (Word(src, at - 2) # n) OR (have > total) THEN status := BadAnswer END;
+    IF (src[at + 1] < 128) & Reads(r.function) & (have > 2) & (src[at + 2] # Size(r)) THEN status := BadAnswer END;   (* LIMITS.md#fixed-by-the-standard *)
+    IF status = Ok THEN
+      IF have < total THEN status := NeedMore; total := total + at - part.start
+      ELSIF (r.form = RTU) & (Checksum(src, at, n) # src[at + n] + 256 * src[at + n + 1]) THEN status := BadAnswer
+      ELSIF src[at + 1] >= 128 THEN IF src[at + 2] = 0 THEN status := BadAnswer ELSE status := Exception END
+      ELSIF ~Reads(r.function) THEN
+        second := r.count; IF r.function < WriteCoils THEN second := Single(r, values[0]) END;
+        IF (Word(src, at + 2) # r.start) OR (Word(src, at + 4) # second) THEN status := BadAnswer END
+      END
+    END
+  END;
+  IF status = NeedMore THEN wanted := total
+  ELSIF status = Exception THEN exception := src[at + 2]
+  ELSIF (status = Ok) & Reads(r.function) THEN
+    FOR i := 0 TO r.count - 1 DO
+      IF Bits(r.function) THEN values[i] := ASR(src[at + 3 + i DIV 8], i MOD 8) MOD 2 ELSE values[i] := Word(src, at + 3 + 2 * i) END
+    END
+  END
+RETURN status
+END Decode;
+END Modbus.Frames.

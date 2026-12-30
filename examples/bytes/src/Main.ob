@@ -1,0 +1,29 @@
+MODULE Main;
+IMPORT Frames := Modbus.Frames, Bytes, Text, Con := IO.Console;
+
+(* Ask device 1 on a serial line for holding register 0, and take its answer apart. *)
+VAR r: Frames.Request; values: ARRAY 1 OF INTEGER; request, answer: ARRAY Frames.MaxFrame OF BYTE; part: Bytes.Range;
+    length, wanted, exception, status, i, ignored: INTEGER; line: STRING;
+
+(* Here your program reads the next byte from the serial line. This one plays the device. *)
+PROCEDURE Receive(at: INTEGER): BYTE;
+VAR bytes: ARRAY 7 OF BYTE;
+BEGIN bytes[0] := 1; bytes[1] := 3; bytes[2] := 2; bytes[3] := 0; bytes[4] := 235; bytes[5] := 0F8H; bytes[6] := 0BH
+RETURN bytes[at]
+END Receive;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  r.form := Frames.RTU; r.unit := 1; r.function := Frames.ReadHoldingRegisters; r.start := 0; r.count := 1;
+  ASSERT(Frames.Encode(r, values, request, length) = Frames.Ok);
+  line := "send"; FOR i := 0 TO length - 1 DO line := line + (" " + Text.FromInt(request[i])) END; ignored := Con.PrintLine(line);
+  part.start := 0; part.count := 0;
+  status := Frames.Decode(r, values, answer, part, wanted, exception);
+  WHILE status = Frames.NeedMore DO
+    WHILE part.count < wanted DO answer[part.count] := Receive(part.count); INC(part.count) END;
+    status := Frames.Decode(r, values, answer, part, wanted, exception)
+  END;
+  IF status = Frames.Ok THEN ignored := Con.PrintLine("register 0 is " + Text.FromInt(values[0])) END;
+  RETURN 0
+END main;
+END Main.
